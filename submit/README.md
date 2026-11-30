@@ -27,9 +27,27 @@ For 2024 data, `samples/` contains the `MINIv6NANOv15` C-I datasets for JetMET0/
 
 Use `request_run_slim.py` with the same two names for slim output. `--nolog` gives every file the Run 2 `overwritten` log names; the default keeps separate logs. `--events` and `--max-files` are optional. The JDL uses 8 CPUs and 4096 MB of memory, as in Run 2. The runtime limit is four hours.
 
+Use `--output-kind friend` for an all-event AK15 friend instead of full or slim output:
+
+```bash
+python3 request_run.py JetMET0 Run2024C-MINIv6NANOv15-v1 --output-kind friend --max-files 1
+```
+
+Friend jobs use `run-mc-2024-friend.sh` or `run-data-2024-friend.sh`, write a JDL with a `_friend` suffix, and put logs in the sample's `friend/` log directory. ROOT files go under `CustomizedNanoAOD-friend/V0/2024/...`; the default full and existing slim paths are unchanged.
+
+The worker first produces the same full customized NanoAOD, then runs `python/friend_nano.py`, removes the temporary full file, and uploads only the friend. Every event is retained, including events with zero AK15 jets. The `Events` tree contains `run`, `luminosityBlock`, `event`, the `AK15Puppi` and `AK15PuppiSubJet` collections, and any MC `GenJetAK15` and `GenSubJetAK15` collections, with their counters and matching indices. This includes all configured AK15 tagger outputs. Additional AK8 scores and standard Nano event branches are omitted. `Runs`, `LuminosityBlocks`, and `tag` are copied; the large `MetaData` and `ParameterSets` trees are omitted.
+
+The same extraction can be run by hand in a CMSSW environment:
+
+```bash
+python3 python/friend_nano.py nano.root nano_friend.root
+```
+
+Friend production still needs temporary disk space for the full NanoAOD. Match the friend to the same official Nano campaign by sample and `(run, luminosityBlock, event)`; file boundaries and entry order can differ. Keep the production configuration, repository revision, model versions, and MiniAOD file list alongside the production records. WZR signal without official Nano should continue to use full or slim output.
+
 When `samples/<datasetname>/<prepid>/filelist` exists, the generator reuses it. Otherwise it queries DAS or lists the signal XRootD directory and writes `filelist` in the same format as Run 2. It writes one JDL per sample under `submit/jdl/` and logs under `submit/log/<datasetname>/<prepid>/`; it does not submit automatically. The proxy comes from `submit/x509up-gen` and is referenced in the JDL as `submit/x509up`.
 
-The worker creates CMSSW_15_0_10, clones `hypnotismer/NanoTuples` branch `nanov15-finetune-xggg`, downloads the AK15 xggg and AK8 ONNX models, builds, runs, and copies the output to IHEP EOS. The slim worker uses `python/slim_nano.py` from that GitHub branch, so push selection changes there before submitting slim jobs.
+The worker creates CMSSW_15_0_10, clones `hypnotismer/NanoTuples` branch `nanov15-finetune-xggg`, downloads the AK15 xggg and AK8 ONNX models, builds, runs, and copies the output to IHEP EOS. The slim and friend workers use `python/slim_nano.py` and `python/friend_nano.py` from that GitHub branch, so push postprocessing changes there before submitting those jobs.
 
 ## Sample scans
 

@@ -16,8 +16,8 @@ if [[ "$NANO_MODE" != mc && "$NANO_MODE" != data ]]; then
     echo "NANO_MODE must be mc or data" >&2
     exit 2
 fi
-if [[ "$NANO_OUTPUT_KIND" != full && "$NANO_OUTPUT_KIND" != slim ]]; then
-    echo "NANO_OUTPUT_KIND must be full or slim" >&2
+if [[ "$NANO_OUTPUT_KIND" != full && "$NANO_OUTPUT_KIND" != slim && "$NANO_OUTPUT_KIND" != friend ]]; then
+    echo "NANO_OUTPUT_KIND must be full, slim or friend" >&2
     exit 2
 fi
 events=$1
@@ -76,6 +76,11 @@ if [[ "$NANO_OUTPUT_KIND" == slim ]]; then
     python3 PhysicsTools/NanoTuples/python/slim_nano.py "$output_file" "$workdir/nano_slim.root"
     test -s "$workdir/nano_slim.root"
     output_file="$workdir/nano_slim.root"
+    rm "$workdir/nano.root"
+elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
+    python3 PhysicsTools/NanoTuples/python/friend_nano.py "$output_file" "$workdir/nano_friend.root"
+    test -s "$workdir/nano_friend.root"
+    output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"
 fi
 

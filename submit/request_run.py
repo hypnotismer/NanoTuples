@@ -156,7 +156,7 @@ def make_parser(default_output_kind: str = "full") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("datasetname", help="directory name under samples/")
     parser.add_argument("prepid", help="directory name under samples/<datasetname>/")
-    parser.add_argument("--output-kind", choices=("full", "slim"), default=default_output_kind)
+    parser.add_argument("--output-kind", choices=("full", "slim", "friend"), default=default_output_kind)
     parser.add_argument("--events", type=int, help="maximum events per file")
     parser.add_argument("--max-files", type=int)
     parser.add_argument("--nolog", action="store_true", help="use Run 2 overwritten log names")
@@ -183,7 +183,8 @@ def main(default_output_kind: str = "full") -> None:
         raise ValueError(f"Empty dataset file: {dataset_file}")
     isdata = all(dataset.rstrip("/").endswith("/MINIAOD") for dataset in datasets)
     mode = "data" if isdata else "mc"
-    prog = SUBMIT / f"run-{mode}-2024{'-slim' if args.output_kind == 'slim' else ''}.sh"
+    script_suffix = "" if args.output_kind == "full" else "-" + args.output_kind
+    prog = SUBMIT / f"run-{mode}-2024{script_suffix}.sh"
     proxy = generate_x509up()
     all_records = sample_files(directory, proxy)
     if not all_records:
@@ -191,9 +192,11 @@ def main(default_output_kind: str = "full") -> None:
     fill_nevents(directory, all_records, proxy)
     records = all_records[:args.max_files]
 
-    product = "CustomizedNanoAOD-slim" if args.output_kind == "slim" else "CustomizedNanoAOD"
+    product = "CustomizedNanoAOD" + script_suffix
     output_dir = "/".join((OUTPUT_ROOT, product, "V0", "2024", "Data" if isdata else "MC", args.datasetname, args.prepid))
     logdir = SUBMIT / "log" / args.datasetname / args.prepid
+    if args.output_kind == "friend":
+        logdir = logdir / "friend"
     logdir.mkdir(parents=True, exist_ok=True)
     rows = []
     for item in records:
@@ -209,7 +212,7 @@ def main(default_output_kind: str = "full") -> None:
 
     jdl_dir = SUBMIT / "jdl"
     jdl_dir.mkdir(exist_ok=True)
-    suffix = "_slim" if args.output_kind == "slim" else ""
+    suffix = "" if args.output_kind == "full" else "_" + args.output_kind
     jdl = jdl_dir / f"{args.datasetname}_{args.prepid}{suffix}.jdl"
     lines = [
         "Universe = vanilla",
