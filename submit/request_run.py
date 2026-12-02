@@ -152,11 +152,24 @@ def fill_nevents(directory: Path, records: list[dict], proxy: Path) -> None:
             os.environ["X509_USER_PROXY"] = previous_proxy
 
 
+def official_nano_dataset(dataset: str) -> str:
+    parts = dataset.strip("/").split("/")
+    if len(parts) != 3 or parts[2] not in {"MINIAOD", "MINIAODSIM"}:
+        raise ValueError("Connected friends require a central MiniAOD dataset; use full/slim for private signal")
+    primary, processing, tier = parts
+    if tier == "MINIAODSIM":
+        if "MiniAODv6" not in processing:
+            raise ValueError("Cannot infer the official Nano campaign; pass --official-dataset")
+        processing = processing.replace("MiniAODv6", "NanoAODv15")
+    return f"/{primary}/{processing}/{'NANOAOD' if tier == 'MINIAOD' else 'NANOAODSIM'}"
+
+
 def make_parser(default_output_kind: str = "full") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("datasetname", help="directory name under samples/")
     parser.add_argument("prepid", help="directory name under samples/<datasetname>/")
     parser.add_argument("--output-kind", choices=("full", "slim", "friend"), default=default_output_kind)
+    parser.add_argument("--official-dataset", help="official Nano dataset for friend connection; inferred for 2024 MiniAODv6")
     parser.add_argument("--events", type=int, help="maximum events per file")
     parser.add_argument("--max-files", type=int)
     parser.add_argument("--nolog", action="store_true", help="use Run 2 overwritten log names")
@@ -181,7 +194,24 @@ def main(default_output_kind: str = "full") -> None:
     datasets = [line.strip() for line in dataset_file.read_text().splitlines() if line.strip()]
     if not datasets:
         raise ValueError(f"Empty dataset file: {dataset_file}")
+    official_datasets = []
+    if args.output_kind == "friend":
+        if any(len(dataset.strip("/").split("/")) != 3 or
+               not dataset.endswith(("/MINIAOD", "/MINIAODSIM")) for dataset in datasets):
+            raise ValueError("Connected friends require central MiniAOD inputs; use full/slim for private signal")
+        if len({dataset.rsplit("/", 1)[1] for dataset in datasets}) != 1:
+            raise ValueError("One friend production cannot mix data and MC datasets")
+        official_datasets = ([args.official_dataset] if args.official_dataset else
+                             sorted({official_nano_dataset(dataset) for dataset in datasets}))
+        if any(not dataset.startswith("/") or not dataset.endswith(("/NANOAOD", "/NANOAODSIM"))
+               for dataset in official_datasets):
+            raise ValueError("--official-dataset must name an official NANOAOD/NANOAODSIM dataset")
+    elif args.official_dataset:
+        raise ValueError("--official-dataset is only used with --output-kind friend")
     isdata = all(dataset.rstrip("/").endswith("/MINIAOD") for dataset in datasets)
+    expected_tier = "/NANOAOD" if isdata else "/NANOAODSIM"
+    if any(not dataset.endswith(expected_tier) for dataset in official_datasets):
+        raise ValueError("Official Nano data tier differs from the MiniAOD inputs")
     mode = "data" if isdata else "mc"
     script_suffix = "" if args.output_kind == "full" else "-" + args.output_kind
     prog = SUBMIT / f"run-{mode}-2024{script_suffix}.sh"
@@ -199,6 +229,7 @@ def main(default_output_kind: str = "full") -> None:
         logdir = logdir / "friend"
     logdir.mkdir(parents=True, exist_ok=True)
     rows = []
+    friend_inputs = []
     for item in records:
         file = item["file"][0]
         name = input_uri(file["name"])
@@ -209,6 +240,8 @@ def main(default_output_kind: str = "full") -> None:
         output = safe_field(output_dir + "/" + basename.replace("MiniAODv6", "CustomizedNanoAODv15"))
         logprefix = logdir / ("overwritten" if args.nolog else Path(basename).stem)
         rows.append(f"{nevents}, {name}, {output}, {logprefix}")
+        if args.output_kind == "friend":
+            friend_inputs.append({"miniaod": file["name"], "friend": output, "expected_events": nevents})
 
     jdl_dir = SUBMIT / "jdl"
     jdl_dir.mkdir(exist_ok=True)
@@ -249,6 +282,13 @@ def main(default_output_kind: str = "full") -> None:
         "",
     ]
     jdl.write_text("\n".join(lines))
+    if args.output_kind == "friend":
+        plan = jdl.with_suffix(".json")
+        plan.write_text(json.dumps({"schema_version": 1, "sample": args.datasetname,
+                                    "production": args.prepid, "official_datasets": official_datasets,
+                                    "inputs": friend_inputs}, indent=2) + "\n")
+        print(f"Friend connection plan: {plan}")
+        print("After all jobs finish, run python/link_friend_nano.py to validate and connect this plan")
     print(f"Prepared {len(rows)} {mode} {args.output_kind} job(s): {jdl}")
     print(f"Submit with: condor_submit {jdl.relative_to(SUBMIT)}")
 

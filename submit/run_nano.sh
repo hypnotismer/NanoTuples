@@ -78,7 +78,7 @@ if [[ "$NANO_OUTPUT_KIND" == slim ]]; then
     output_file="$workdir/nano_slim.root"
     rm "$workdir/nano.root"
 elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
-    python3 PhysicsTools/NanoTuples/python/friend_nano.py "$output_file" "$workdir/nano_friend.root"
+    python3 PhysicsTools/NanoTuples/python/friend_nano.py "$output_file" "$workdir/nano_friend.root" --miniaod "$filein"
     test -s "$workdir/nano_friend.root"
     output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"

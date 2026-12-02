@@ -53,7 +53,7 @@ def open_nano(path: Path):
     return root_file, events
 
 
-def friend(input_path: Path, output_path: Path) -> tuple[int, int]:
+def friend(input_path: Path, output_path: Path, miniaod: str | None = None) -> tuple[int, int]:
     if input_path.resolve() == output_path.resolve():
         raise ValueError("Input and output must be different files")
     source, events = open_nano(input_path)
@@ -84,6 +84,9 @@ def friend(input_path: Path, output_path: Path) -> tuple[int, int]:
                     output.cd()
                     if tree.CloneTree(-1, "fast").Write() <= 0:
                         raise RuntimeError(f"Failed to copy NanoAOD {name}")
+            if miniaod:
+                if output.WriteTObject(ROOT.TObjString(miniaod), "sourceMiniAOD") <= 0:
+                    raise RuntimeError("Failed to record source MiniAOD")
             tag = source.Get("tag")
             if tag and output.WriteTObject(tag, "tag") <= 0:
                 raise RuntimeError("Failed to copy NanoAOD tag")
@@ -109,8 +112,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="full customized NanoAOD ROOT file")
     parser.add_argument("output", type=Path, help="all-event AK15 friend ROOT file")
+    parser.add_argument("--miniaod", help="source MiniAOD LFN/URI for production association")
     args = parser.parse_args()
-    total, branches = friend(args.input, args.output)
+    total, branches = friend(args.input, args.output, args.miniaod)
     print(f"AK15 friend: kept all {total} Events and {branches} branches in {args.output}", flush=True)
 
 
