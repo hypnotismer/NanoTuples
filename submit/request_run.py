@@ -281,11 +281,16 @@ def main(default_output_kind: str = "full") -> None:
         ")",
         "",
     ]
+    if args.output_kind == "friend":
+        selected = ",".join(safe_field(dataset) for dataset in official_datasets)
+        lines.insert(lines.index("request_cpus = 8"),
+                     f'environment = "NANO_OFFICIAL_DATASETS={selected}"')
     jdl.write_text("\n".join(lines))
     if args.output_kind == "friend":
         plan = jdl.with_suffix(".json")
         plan.write_text(json.dumps({"schema_version": 1, "sample": args.datasetname,
                                     "production": args.prepid, "official_datasets": official_datasets,
+                                    "friend_format": "NanoTuples-partitioned-friend-v1",
                                     "inputs": friend_inputs}, indent=2) + "\n")
         print(f"Friend connection plan: {plan}")
         print("After all jobs finish, run python/link_friend_nano.py to validate and connect this plan")

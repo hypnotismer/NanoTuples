@@ -27,6 +27,10 @@ KEY_TYPE = np.dtype([("run", "<u4"), ("luminosityBlock", "<u4"), ("event", "<u8"
 FORMAT = "NanoTuples-connected-friends-v1"
 
 
+class NoOfficialNano(RuntimeError):
+    """Discovery succeeded, but the requested campaign has no valid candidate."""
+
+
 def lfn(path: str) -> str:
     path = urlsplit(path).path if path.startswith("root://") else path
     return "/" + path.lstrip("/")
@@ -97,10 +101,10 @@ class Discovery:
                 if "/AOD/" in parent or "/AODSIM/" in parent:
                     found.update(keep(self.query("child", parent)))
         if not found:
-            raise RuntimeError(f"No official Nano in {sorted(self.datasets)} for {miniaod}")
+            raise NoOfficialNano(f"No official Nano in {sorted(self.datasets)} for {miniaod}")
         found = sorted(path for path in found if self.valid(path))
         if not found:
-            raise RuntimeError(f"No valid official Nano for {miniaod}")
+            raise NoOfficialNano(f"No valid official Nano for {miniaod}")
         return found
 
 
@@ -186,7 +190,7 @@ def align(path: str, sources: list[dict], mappings: list[tuple], cache: Official
         if np.any(source_entry[nano_entries] >= 0):
             raise RuntimeError(f"More than one friend matches the same event in {path}")
         source_entry[nano_entries] = offset + raw_entries
-        if chain.Add(source["friend"]) != 1:
+        if chain.AddFile(source["friend"], ROOT.TTree.kMaxEntries, source.get("tree", "Events")) != 1:
             raise RuntimeError(f"Cannot add friend: {source['friend']}")
         offset += source["events"]
     covered = int(np.count_nonzero(source_entry >= 0))
@@ -215,6 +219,7 @@ def align(path: str, sources: list[dict], mappings: list[tuple], cache: Official
     try:
         output.cd()
         tree = chain.CloneTree(0)
+        tree.SetName("Events")
         has_friend = array("b", [0])
         tree.Branch("hasAK15Friend", has_friend, "hasAK15Friend/O")
         previous_source = -1
@@ -272,6 +277,85 @@ def align(path: str, sources: list[dict], mappings: list[tuple], cache: Official
             "covered_events": covered, "nano_uuid": record["uuid"]}
 
 
+def preserve_missing(source_record: dict, rows: np.ndarray, expected_keys: np.ndarray,
+                     output_path: Path) -> dict:
+    """Make a local full Nano pair for events absent from the selected official Nano."""
+    source, _ = open_remote(source_record["friend"])
+    output = None
+    try:
+        if source.GetUUID().AsString() != source_record["uuid"]:
+            raise RuntimeError("A source friend changed during connection")
+        tree = source.Get("MissingEvents")
+        if not tree:
+            raise RuntimeError("Missing full event payload for unmatched rows")
+        output = ROOT.TFile.Open(str(output_path), "RECREATE", "", source.GetCompressionSettings())
+        output.cd()
+        copied = tree.CloneTree(0)
+        copied.SetName("Events")
+        present = array("b", [1])
+        copied.Branch("hasAK15Friend", present, "hasAK15Friend/O")
+        for entry in rows:
+            if tree.GetEntry(int(entry)) <= 0 or copied.Fill() <= 0:
+                raise RuntimeError("Cannot preserve a full unmatched event")
+        if copied.Write() <= 0:
+            raise RuntimeError("Cannot write full unmatched events")
+        # Source-level sums overlap the official sample; retain them as provenance.
+        for name in ("Runs", "LuminosityBlocks"):
+            metadata = source.Get(name)
+            if metadata:
+                output.cd()
+                provenance = metadata.CloneTree(-1, "fast")
+                provenance.SetName("Source" + name)
+                if provenance.Write() <= 0:
+                    raise RuntimeError(f"Cannot retain source {name}")
+        # Recompute the usual event normalization for only these extra events.
+        names = ["run"] + (["genWeight"] if copied.GetBranch("genWeight") else [])
+        columns = ROOT.RDataFrame(copied).AsNumpy(names)
+        output.cd()
+        runs = ROOT.TTree("Runs", "Normalization for full unmatched events only")
+        run = array("I", [0])
+        runs.Branch("run", run, "run/i")
+        count, sumw, sumw2 = array("q", [0]), array("d", [0]), array("d", [0])
+        if "genWeight" in columns:
+            runs.Branch("genEventCount", count, "genEventCount/L")
+            runs.Branch("genEventSumw", sumw, "genEventSumw/D")
+            runs.Branch("genEventSumw2", sumw2, "genEventSumw2/D")
+        for number in np.unique(columns["run"]):
+            run[0] = int(number)
+            selected = columns["run"] == number
+            if "genWeight" in columns:
+                weights = columns["genWeight"][selected].astype(np.float64)
+                count[0] = len(weights)
+                sumw[0] = float(weights.sum())
+                sumw2[0] = float(np.dot(weights, weights))
+            runs.Fill()
+        if runs.Write() <= 0:
+            raise RuntimeError("Cannot write unmatched-event normalization")
+        tag = source.Get("tag")
+        if tag and output.WriteTObject(tag, "tag") <= 0:
+            raise RuntimeError("Cannot copy unmatched Nano tag")
+        pair = {"nano": output_path.name, "friend": output_path.name,
+                "events": len(rows), "covered_events": len(rows),
+                "nano_uuid": output.GetUUID().AsString(), "kind": "full_missing"}
+        connection = {**pair, "format": FORMAT,
+                      "sources": [{"miniaod": source_record["miniaod"],
+                                   "friend": source_record["friend"],
+                                   "uuid": source_record["uuid"], "events": len(rows)}]}
+        if output.WriteTObject(ROOT.TObjString(json.dumps(connection)), "NanoTuplesConnection") <= 0:
+            raise RuntimeError("Cannot write unmatched-event connection metadata")
+    finally:
+        if output:
+            output.Close()
+        source.Close()
+    check, checked = open_nano(output_path)
+    try:
+        if not np.array_equal(keys(checked), expected_keys):
+            raise RuntimeError("Full unmatched event payload changed during connection")
+    finally:
+        check.Close()
+    return pair
+
+
 def connect(plan_path: Path, output_directory: Path, *, redirector="root://cms-xrd-global.cern.ch/",
             scratch: Path | None = None, allow_partial=False) -> dict:
     plan = json.loads(plan_path.read_text())
@@ -292,6 +376,10 @@ def connect(plan_path: Path, output_directory: Path, *, redirector="root://cms-x
         seen_friends = set()
         reference_schema = None
         checked_events = 0
+        fallbacks = []
+        fallback_keys = []
+        official_matched_events = 0
+        full_missing_events = 0
         for index, item in enumerate(inputs):
             miniaod = item["miniaod"]
             if lfn(miniaod) in seen_sources:
@@ -303,42 +391,77 @@ def connect(plan_path: Path, output_directory: Path, *, redirector="root://cms-x
             print(f"Checking input {index + 1}/{len(inputs)}: {miniaod}", flush=True)
             source, tree = open_remote(item["friend"])
             try:
-                source_keys = keys(tree)
-                unique_order(source_keys, item["friend"])
-                if len(source_keys) != item["expected_events"]:
-                    raise RuntimeError(f"Friend event count differs from its production plan: {item['friend']}")
                 actual_source = source.Get("sourceMiniAOD")
                 if actual_source and lfn(str(actual_source.GetString())) != lfn(miniaod):
                     raise RuntimeError(f"Friend MiniAOD provenance differs from its production plan: {item['friend']}")
                 if tree.GetBranch("hasAK15Friend"):
                     raise RuntimeError("Connection inputs must be raw friends, not already aligned files")
                 source_uuid = source.GetUUID().AsString()
-                signature = schema(tree)
-                if reference_schema is not None and signature != reference_schema:
-                    raise RuntimeError("Friend branch schemas differ within one sample")
-                reference_schema = signature
+                metadata = source.Get("NanoTuplesFriendCheck")
+                partition = json.loads(str(metadata.GetString())) if metadata else None
+                full_tree = source.Get("MissingEvents")
+                if full_tree and not partition:
+                    raise RuntimeError("Full missing-event payload has no production check metadata")
+                if partition and (partition.get("format") != "NanoTuples-partitioned-friend-v1" or
+                                  partition.get("miniaod") != lfn(miniaod) or
+                                  set(partition.get("official_datasets", [])) != set(discovery.datasets)):
+                    raise RuntimeError("Friend check metadata differs from the production plan")
+                streams = []
+                for tree_name, stream in (("Events", tree), ("MissingEvents", full_tree)):
+                    if not stream:
+                        continue
+                    signature = schema(stream)
+                    if reference_schema is not None and signature != reference_schema:
+                        raise RuntimeError("Friend branch schemas differ within one sample")
+                    reference_schema = signature
+                    source_keys = keys(stream)
+                    unique_order(source_keys, item["friend"] + ":" + tree_name)
+                    record = {"miniaod": miniaod, "friend": item["friend"], "tree": tree_name,
+                              "events": len(source_keys), "schema": signature, "uuid": source_uuid}
+                    streams.append((record, source_keys))
+                all_keys = np.concatenate([values for _, values in streams])
+                unique_order(all_keys, item["friend"])
+                if len(all_keys) != item["expected_events"]:
+                    raise RuntimeError(f"Friend event count differs from its production plan: {item['friend']}")
+                if partition and (partition.get("events") != len(all_keys) or
+                                  partition.get("friend_events") != len(streams[0][1]) or
+                                  partition.get("full_events") != (len(streams[1][1]) if len(streams) > 1 else 0)):
+                    raise RuntimeError("Partition event counts differ from their metadata")
             finally:
                 source.Close()
-            source_record = {"miniaod": miniaod, "friend": item["friend"],
-                             "events": len(source_keys), "schema": signature, "uuid": source_uuid}
-            counts = np.zeros(len(source_keys), dtype=np.uint32)
-            paths = discovery.candidates(miniaod)
+            try:
+                paths = discovery.candidates(miniaod)
+            except NoOfficialNano:
+                if not partition:
+                    raise
+                paths = []
             paths = sorted(set(uri(path, redirector) for path in paths))
-            for path in paths:
-                _, (_, sorted_keys, order) = cache.get(path)
-                raw_entries, nano_entries = match(source_keys, sorted_keys, order)
-                counts[raw_entries] += 1
-                if len(raw_entries):
-                    filename = workspace / f"match_{index}_{hashlib.sha256(path.encode()).hexdigest()}.npz"
-                    np.savez(filename, raw=raw_entries, nano=nano_entries)
-                    groups.setdefault(path, []).append((source_record, filename))
-            if np.any(counts != 1):
-                missing = int(np.count_nonzero(counts == 0))
+            for stream_index, (source_record, source_keys) in enumerate(streams):
+                counts = np.zeros(len(source_keys), dtype=np.uint32)
+                for path in paths:
+                    _, (_, sorted_keys, order) = cache.get(path)
+                    raw_entries, nano_entries = match(source_keys, sorted_keys, order)
+                    counts[raw_entries] += 1
+                    if len(raw_entries):
+                        filename = workspace / f"match_{index}_{stream_index}_{hashlib.sha256(path.encode()).hexdigest()}.npz"
+                        np.savez(filename, raw=raw_entries, nano=nano_entries)
+                        groups.setdefault(path, []).append((source_record, filename))
+                missing = np.flatnonzero(counts == 0)
                 ambiguous = int(np.count_nonzero(counts > 1))
-                raise RuntimeError(f"Official Nano matching failed for {miniaod}: "
-                                   f"{missing} missing, {ambiguous} multiply matched events")
-            checked_events += len(source_keys)
-            print(f"Checked {len(source_keys)} events: {miniaod}", flush=True)
+                if ambiguous or (len(missing) and source_record["tree"] != "MissingEvents"):
+                    raise RuntimeError(f"Official Nano matching failed for {miniaod}: "
+                                       f"{len(missing)} missing, {ambiguous} multiply matched events")
+                if len(missing):
+                    fallback_keys.append(source_keys[missing])
+                    name = f"missing_{index}_{stream_index}.root"
+                    pair = preserve_missing(source_record, missing, source_keys[missing], temporary / name)
+                    fallbacks.append(pair)
+                    full_missing_events += len(missing)
+                official_matched_events += int(np.count_nonzero(counts == 1))
+            checked_events += len(all_keys)
+            print(f"Checked {len(all_keys)} events: {miniaod}", flush=True)
+        if fallback_keys:
+            unique_order(np.concatenate(fallback_keys), "full missing-event production")
         pairs = []
         for path, members in sorted(groups.items()):
             sources = [source for source, _ in members]
@@ -351,11 +474,14 @@ def connect(plan_path: Path, output_directory: Path, *, redirector="root://cms-x
             pair = align(path, sources, mappings, cache, temporary / name, allow_partial)
             pairs.append(pair)
             print(f"Connected {pair['covered_events']}/{pair['events']} events: {path}", flush=True)
+        pairs.extend(fallbacks)
         if sum(pair["covered_events"] for pair in pairs) != checked_events:
             raise RuntimeError("Connected event total differs from the production inputs")
         result = {"format": FORMAT, "sample": plan.get("sample"), "production": plan.get("production"),
                   "official_datasets": plan.get("official_datasets", []), "checked_events": checked_events,
-                  "partial": any(pair["covered_events"] != pair["events"] for pair in pairs), "pairs": pairs}
+                  "partial": any(pair["covered_events"] != pair["events"] for pair in pairs),
+                  "official_matched_events": official_matched_events,
+                  "full_missing_events": full_missing_events, "pairs": pairs}
         (temporary / "connections.json").write_text(json.dumps(result, indent=2) + "\n")
         temporary.replace(output_directory)
         return result
@@ -380,7 +506,10 @@ class ConnectedNano:
             friend_path = pair["friend"]
             if not friend_path.startswith(("/", "root://")):
                 friend_path = str(path.parent / friend_path)
-            nano_file, nano_tree = open_remote(pair["nano"])
+            nano_path = pair["nano"]
+            if not nano_path.startswith(("/", "root://")):
+                nano_path = str(path.parent / nano_path)
+            nano_file, nano_tree = open_remote(nano_path)
             friend_file = None
             try:
                 friend_file, friend_tree = open_remote(friend_path)
@@ -399,7 +528,7 @@ class ConnectedNano:
                 if friend_file:
                     friend_file.Close()
                 nano_file.Close()
-            if self.nano.Add(pair["nano"]) != 1 or self.friend.Add(friend_path) != 1:
+            if self.nano.Add(nano_path) != 1 or self.friend.Add(friend_path) != 1:
                 raise RuntimeError("Cannot open a connected Nano/friend pair")
         if self.nano.GetEntries() != self.friend.GetEntries():
             raise RuntimeError("Connected Nano/friend entry counts differ")

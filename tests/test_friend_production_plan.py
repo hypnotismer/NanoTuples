@@ -55,6 +55,8 @@ class ProductionPlanTests(unittest.TestCase):
                     self.assertIn("CustomizedNanoAOD" + script_suffix + "/V0/2024/", jdl.read_text())
                     if kind == "friend":
                         plan = json.loads(jdl.with_suffix(".json").read_text())
+                        self.assertIn('environment = "NANO_OFFICIAL_DATASETS=', jdl.read_text())
+                        self.assertEqual(plan["friend_format"], "NanoTuples-partitioned-friend-v1")
                         self.assertEqual(len(plan["inputs"]), 1)
                         self.assertEqual(plan["inputs"][0]["expected_events"], 7)
                         self.assertEqual(plan["inputs"][0]["miniaod"], "/store/" + mode + "/one.root")

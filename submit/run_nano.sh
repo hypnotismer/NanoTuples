@@ -20,6 +20,10 @@ if [[ "$NANO_OUTPUT_KIND" != full && "$NANO_OUTPUT_KIND" != slim && "$NANO_OUTPU
     echo "NANO_OUTPUT_KIND must be full, slim or friend" >&2
     exit 2
 fi
+if [[ "$NANO_OUTPUT_KIND" == friend && -z "${NANO_OFFICIAL_DATASETS:-}" ]]; then
+    echo "Friend output needs NANO_OFFICIAL_DATASETS; regenerate the friend JDL" >&2
+    exit 2
+fi
 events=$1
 threads=$2
 filein=$3
@@ -78,7 +82,17 @@ if [[ "$NANO_OUTPUT_KIND" == slim ]]; then
     output_file="$workdir/nano_slim.root"
     rm "$workdir/nano.root"
 elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
-    python3 PhysicsTools/NanoTuples/python/friend_nano.py "$output_file" "$workdir/nano_friend.root" --miniaod "$filein"
+    IFS=',' read -r -a official_datasets <<< "$NANO_OFFICIAL_DATASETS"
+    friend_options=(--miniaod "$filein" --scratch "$workdir"
+                    --redirector "${NANO_FRIEND_REDIRECTOR:-root://cms-xrd-global.cern.ch/}")
+    for dataset in "${official_datasets[@]}"; do
+        friend_options+=(--official-dataset "$dataset")
+    done
+    if (( events >= 0 )); then
+        friend_options+=(--expected-events "$events")
+    fi
+    python3 PhysicsTools/NanoTuples/python/partition_friend_nano.py \
+        "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}"
     test -s "$workdir/nano_friend.root"
     output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"
