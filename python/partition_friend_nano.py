@@ -18,7 +18,7 @@ try:
 except ImportError:
     import link_friend_nano as link
 
-FORMAT = "NanoTuples-partitioned-friend-v1"
+FORMAT = "NanoTuples-mapped-friend-v2"
 MISSING_TREE = "MissingEvents"
 METADATA = "NanoTuplesFriendCheck"
 
@@ -29,13 +29,24 @@ def copy_rows(tree, output, name, entries, branches=None):
     for branch in branches or []:
         tree.SetBranchStatus(branch, 1)
     output.cd()
-    if len(entries) == tree.GetEntries():
+    if len(entries) == tree.GetEntries() and np.all(entries == np.arange(len(entries))):
         copied = tree.CloneTree(-1, "fast")
     else:
         copied = tree.CloneTree(0)
-        for entry in entries:
-            if tree.GetEntry(int(entry)) <= 0 or copied.Fill() <= 0:
-                raise RuntimeError(f"Cannot copy entry {entry} into {name}")
+        copied.SetName(name)
+        if len(entries):
+            if not hasattr(ROOT, "NanoTuplesCopyRows"):
+                if not ROOT.gInterpreter.Declare("""
+                    void NanoTuplesCopyRows(TTree& input, TTree& output,
+                                            const std::int64_t* entries, size_t count) {
+                        for (size_t i = 0; i < count; ++i) {
+                            if (input.GetEntry(entries[i]) <= 0 || output.Fill() <= 0)
+                                throw std::runtime_error("Cannot copy selected Nano entry");
+                        }
+                    }
+                """):
+                    raise RuntimeError("Cannot load ROOT entry copier")
+            ROOT.NanoTuplesCopyRows(tree, copied, np.ascontiguousarray(entries, dtype=np.int64), len(entries))
     copied.SetName(name)
     if copied.GetEntries() != len(entries) or copied.Write() <= 0:
         raise RuntimeError(f"Incomplete {name} output")
@@ -60,26 +71,36 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
         link.unique_order(values, str(input_path))
         if expected_events is not None and len(values) != expected_events:
             raise RuntimeError("Customized Nano event count differs from the production input")
-        with tempfile.TemporaryDirectory(prefix="nano_partition_keys_", dir=scratch) as directory:
-            cache = link.OfficialCache(Path(directory))
-            discovery = link.Discovery(official_datasets)
+        discovery = link.Discovery(official_datasets)
+        try:
+            paths = discovery.candidates(miniaod)
+        except link.NoOfficialNano:
+            paths = []
+        covered = np.zeros(len(values), dtype=bool)
+        official = []
+        groups = []
+        for path in sorted(set(link.uri(p, redirector) for p in paths)):
+            nano, nano_tree = link.open_remote(path)
             try:
-                paths = discovery.candidates(miniaod)
-            except link.NoOfficialNano:
-                paths = []
-            counts = np.zeros(len(values), dtype=np.uint32)
-            official = []
-            for path in sorted(set(link.uri(p, redirector) for p in paths)):
-                record, (_, sorted_keys, order) = cache.get(path)
-                rows, _ = link.match(values, sorted_keys, order)
-                counts[rows] += 1
-                official.append({"uri": path, "uuid": record["uuid"],
-                                 "events": record["events"], "matched_events": len(rows)})
-            if np.any(counts > 1):
-                raise RuntimeError("Official Nano ambiguously matches "
-                                   f"{np.count_nonzero(counts > 1)} input events")
-        matched = np.flatnonzero(counts == 1)
-        missing = np.flatnonzero(counts == 0)
+                nano_keys = link.keys(nano_tree)
+                order = link.unique_order(nano_keys, path)
+                rows, entries = link.match(values, nano_keys[order], order)
+                if covered[rows].any():
+                    raise RuntimeError("Official Nano ambiguously matches input events")
+                covered[rows] = True
+                entry_order = np.argsort(entries)
+                groups.append(rows[entry_order])
+                entries = entries[entry_order]
+                # Half-open intervals describe the exact official rows, including gaps.
+                starts = np.r_[0, 1 + np.flatnonzero(np.diff(entries) != 1)] if len(entries) else []
+                stops = np.r_[starts[1:], len(entries)] if len(entries) else []
+                ranges = [[int(entries[a]), int(entries[b - 1]) + 1] for a, b in zip(starts, stops)]
+                official.append({"uri": path, "uuid": nano.GetUUID().AsString(),
+                                 "events": len(nano_keys), "matched_events": len(rows), "ranges": ranges})
+            finally:
+                nano.Close()
+        matched = np.concatenate(groups) if groups else np.empty(0, dtype=np.int64)
+        missing = np.flatnonzero(~covered)
         lumis = Counter((int(v["run"]), int(v["luminosityBlock"])) for v in values[missing])
         report = {"format": FORMAT, "miniaod": link.lfn(miniaod),
                   "official_datasets": sorted(set(official_datasets)), "official_files": official,

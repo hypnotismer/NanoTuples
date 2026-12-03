@@ -290,10 +290,10 @@ def main(default_output_kind: str = "full") -> None:
         plan = jdl.with_suffix(".json")
         plan.write_text(json.dumps({"schema_version": 1, "sample": args.datasetname,
                                     "production": args.prepid, "official_datasets": official_datasets,
-                                    "friend_format": "NanoTuples-partitioned-friend-v1",
+                                    "friend_format": "NanoTuples-mapped-friend-v2",
                                     "inputs": friend_inputs}, indent=2) + "\n")
         print(f"Friend connection plan: {plan}")
-        print("After all jobs finish, run python/link_friend_nano.py to validate and connect this plan")
+        print("Once the jobs finish, pass this plan directly to load_connected().")
     print(f"Prepared {len(rows)} {mode} {args.output_kind} job(s): {jdl}")
     print(f"Submit with: condor_submit {jdl.relative_to(SUBMIT)}")
 

@@ -402,7 +402,7 @@ def connect(plan_path: Path, output_directory: Path, *, redirector="root://cms-x
                 full_tree = source.Get("MissingEvents")
                 if full_tree and not partition:
                     raise RuntimeError("Full missing-event payload has no production check metadata")
-                if partition and (partition.get("format") != "NanoTuples-partitioned-friend-v1" or
+                if partition and (partition.get("format") not in ("NanoTuples-partitioned-friend-v1", "NanoTuples-mapped-friend-v2") or
                                   partition.get("miniaod") != lfn(miniaod) or
                                   set(partition.get("official_datasets", [])) != set(discovery.datasets)):
                     raise RuntimeError("Friend check metadata differs from the production plan")
@@ -538,8 +538,18 @@ class ConnectedNano:
         return ROOT.RDataFrame(self.nano).Filter("ak15.hasAK15Friend", "validated friend coverage")
 
 
-def load_connected(path: str | Path) -> ConnectedNano:
-    return ConnectedNano(Path(path))
+def load_connected(path: str | Path):
+    path = Path(path)
+    plan = json.loads(path.read_text())
+    if plan.get("friend_format") == "NanoTuples-mapped-friend-v2":
+        try:
+            from .mapped_nano import MappedNano
+        except ImportError:
+            from mapped_nano import MappedNano
+        return MappedNano(plan)
+    if "inputs" in plan:
+        raise ValueError("Legacy plan has no worker entry maps. Use link_friend_nano.py on its outputs first.")
+    return ConnectedNano(path)
 
 
 def main() -> None:

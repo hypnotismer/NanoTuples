@@ -112,6 +112,77 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(fallback.Get("SourceRuns"))
         fallback.Close()
 
+    def test_read_submission_plan_directly(self):
+        # The input is shuffled across two official files, with gaps and a full fallback.
+        one = self.official("one", [10, self.events[2], 12])
+        two = self.official("two", [self.events[0], 20])
+        self.produce([one, two])
+        plan = self.path / "direct.json"
+        plan.write_text(json.dumps({"official_datasets": [DATASET], "friend_format": part.FORMAT,
+                                    "inputs": [{"miniaod": MINI, "friend": str(self.output),
+                                                "expected_events": 3}]}))
+        with patch.object(link.Discovery, "candidates", side_effect=AssertionError("rediscovery")), \
+                patch.object(link, "keys", side_effect=AssertionError("second identifier scan")):
+            connected = link.load_connected(plan)
+            frame = connected.dataframe()
+            for _ in range(2):
+                data = frame.AsNumpy(["event", "ak15.event", "PFMET_pt", "ak15.AK15Puppi_pt"])
+                np.testing.assert_array_equal(data["event"], data["ak15.event"])
+                self.assertEqual(set(data["event"]), set(self.events))
+                for event, met, jets in zip(data["event"], data["PFMET_pt"], data["ak15.AK15Puppi_pt"]):
+                    self.assertEqual(met, int(event) % 100 + (2000 if int(event) == self.events[1] else 100))
+                    self.assertEqual(len(jets), int(event) % 3)
+            self.assertEqual(frame.Filter("ak15.nAK15Puppi > 0 && PFMET_pt > 0").Count().GetValue(), 2)
+
+    def test_shared_official_and_implicit_mt(self):
+        other_mini = MINI.replace("mini.root", "other.root")
+        additional = [BASE_EVENT + 4, BASE_EVENT + 5]
+        nano = self.official("shared", [additional[1], self.events[2], self.events[0],
+                                        additional[0], self.events[1]])
+        self.produce([nano])
+        self.output = self.path / "other.root"
+        write_tree(self.full, additional, custom=True, mc=True)
+        root = ROOT.TFile.Open(str(self.full), "UPDATE")
+        tree = root.Get("Events")
+        met = array("f", [50])
+        branch = tree.Branch("PFMET_pt", met, "PFMET_pt/F")
+        for _ in additional:
+            branch.Fill()
+        tree.Write("", ROOT.TObject.kOverwrite)
+        root.Close()
+        with patch.object(link.Discovery, "candidates", return_value=[nano]):
+            part.partition(self.full, self.output, miniaod=other_mini, official_datasets=[DATASET])
+        plan = self.path / "direct.json"
+        items = [{"miniaod": MINI, "friend": str(self.path / "friend.root"), "expected_events": 3},
+                 {"miniaod": other_mini, "friend": str(self.output), "expected_events": 2}]
+        plan.write_text(json.dumps({"official_datasets": [DATASET], "friend_format": part.FORMAT,
+                                    "inputs": items}))
+        ROOT.EnableImplicitMT(2)
+        try:
+            connected = link.load_connected(plan)
+            columns = connected.dataframe().AsNumpy(["event", "ak15.event", "ak15.AK15Puppi_pt"])
+            self.assertEqual(sorted(columns["event"]), self.events + additional)
+            np.testing.assert_array_equal(columns["event"], columns["ak15.event"])
+        finally:
+            ROOT.DisableImplicitMT()
+
+    def test_duplicate_missing_events_across_workers_fail(self):
+        items = []
+        for name in ("a", "b"):
+            mini = MINI.replace("mini.root", name + ".root")
+            output = self.path / (name + ".root")
+            with patch.object(link.Discovery, "candidates", return_value=[]):
+                part.partition(self.full, output, miniaod=mini, official_datasets=[DATASET])
+            items.append({"miniaod": mini, "friend": str(output), "expected_events": 3})
+        plan = self.path / "direct.json"
+        plan.write_text(json.dumps({"official_datasets": [DATASET], "friend_format": part.FORMAT,
+                                    "inputs": items[:1]}))
+        self.assertEqual(link.load_connected(plan).dataframe().Count().GetValue(), 3)
+        plan.write_text(json.dumps({"official_datasets": [DATASET], "friend_format": part.FORMAT,
+                                    "inputs": items}))
+        with self.assertRaisesRegex(ValueError, "Repeated full fallback event"):
+            link.load_connected(plan)
+
     def test_all_matched_has_no_full_tree(self):
         nano = self.official("nano", self.events[::-1])
         result = self.produce([nano])

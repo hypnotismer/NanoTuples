@@ -56,40 +56,21 @@ python3 python/partition_friend_nano.py nano.root nano_friend.root \
 
 Friend production still needs temporary disk space for the full NanoAOD. Keep the production configuration, repository revision, model versions, and MiniAOD file list alongside the production records. WZR signal without official Nano should continue to use full or slim output.
 
-### Finish official Nano connections in NanoTuples
+### Read completed friend jobs
 
-For friend jobs, `request_run.py` also writes `submit/jdl/<datasetname>_<prepid>_friend.json`. This production plan records each MiniAOD, its expected friend path and event count, and the official Nano dataset. The standard 2024 MiniAODv6/NanoAODv15 campaign is inferred; use `--official-dataset /Primary/Processing/NANOAODSIM` (or `/NANOAOD` for data) to select another exact official campaign. Existing friends can be connected by regenerating the plan with the original submission arguments. Old AK15-only outputs work when all events are covered; an affected MiniAOD must be reprocessed to recover full branches for genuinely missing events.
-
-After all jobs in that plan finish, run the repository's connection stage in a CMSSW environment:
-
-```bash
-cd "$CMSSW_BASE/src/PhysicsTools/NanoTuples"
-python3 python/link_friend_nano.py \
-  submit/jdl/<datasetname>_<prepid>_friend.json \
-  --output-dir /path/to/new-connected-production \
-  --scratch /tmp/zkou --proxy submit/x509up
-```
-
-The connection stage reads both trees, verifies their counts and disjoint event IDs, and checks that the saved campaign agrees with the plan. It uses DBS child relationships for MC and, when needed, common AOD parents for data. It restricts candidates to the selected official dataset and valid DBS files. It checks every expected input friend, requires each AK15-only `(run, luminosityBlock, event)` to match exactly one official Nano event, rejects duplicates and differing schemas, and writes one aligned AK15 friend per official Nano. Multiple MiniAODs merged into a Nano, a MiniAOD split across Nanos, shuffled entries, zero-jet events and 64-bit event identifiers are handled here. Event-key caches use local scratch; official-backed physics branches are not copied into the output; only genuinely unmatched rows retain their full payload.
-
-Rows in `MissingEvents` are checked again at connection time. If the official campaign has since recovered them, their AK15 payload is aligned to official Nano. Otherwise their complete payload is copied into a connected local Nano file. The same file supplies both the standard columns and the `ak15` alias, so `load_connected(...).dataframe()` includes official-backed and full-payload events together. The catalog records `official_matched_events` and `full_missing_events`; neither part is silently excluded. If a tree lacks full payload, unresolved events still fail as before.
-
-Fallback files retain original run/lumi metadata under `SourceRuns`/`SourceLuminosityBlocks` for provenance. Their `Runs` tree recomputes `genEventCount`, `genEventSumw` and `genEventSumw2` for just the fallback events from stored `genWeight` (or contains run IDs for data). Sum normalization from official Nano Runs and fallback Runs once; do not add `SourceRuns`. Additional LHE/PS run sums for fallback rows must be computed from their event weights rather than the overlapping source-level sums.
-
-The production is published atomically only after validation completes: `connections.json` lists the official Nano/aligned-friend pairs, and each ROOT file records its connection metadata. `Runs` and `LuminosityBlocks` in these aligned files come from the paired official Nano; use one normalization source, not the sum of official and friend copies. Incomplete official-file coverage fails by default. For an intentional small test such as `--max-files 1` or `--events 5000`, explicitly add `--allow-partial`: uncovered Nano rows have empty AK15 collections and `hasAK15Friend=false`; covered zero-jet rows remain `true`. The repository loader automatically excludes uncovered rows.
-
-Downstream code loads the already connected production without implementing event matching:
+Use the JSON plan that `request_run.py` writes alongside the JDL. The worker matches the three event identifiers once, orders the matched AK15 rows by official file and entry, and stores the corresponding half-open entry intervals and official file UUIDs in `NanoTuplesFriendCheck`. Consecutive official entries share one interval. For unmatched events the worker keeps the full payload in `MissingEvents`. These choices are fixed to the official files available during production.
 
 ```python
 from PhysicsTools.NanoTuples.link_friend_nano import load_connected
 
-connected = load_connected("/path/to/new-connected-production/connections.json")
-df = connected.dataframe()
-df = df.Filter("ak15.nAK15Puppi > 0 && PFMET_pt > 100")
-# Continue with analysis cuts and Snapshot. Keep `connected` alive while using df.
+sample = load_connected("submit/jdl/EGamma0_Run2024C-MINIv6NANOv15-v1_friend.json")
+df = sample.dataframe().Filter("ak15.nAK15Puppi > 0 && PFMET_pt > 100")
+df.Snapshot("Events", "selected.root", ["run", "luminosityBlock", "event", "PFMET_pt"])
 ```
 
-The loader owns the official and aligned-friend chains in the catalog's order and attaches alias `ak15`; standard Nano columns are read normally. Keep the catalog and its aligned ROOT files together. Existing output directories are never overwritten by the connection stage.
+The loader reads the map from each worker output, checks production counts and rejects overlapping official entry ranges. If two full fallback trees share a run/lumi, it checks their stored event IDs for duplicates. ROOT reads requested columns directly from the recorded entries and checks UUIDs on file changes. The same dataframe includes the full rows from `MissingEvents`. For normalization, use the worker's source `Runs` once per complete MiniAOD, including its matched and missing events. For an event-limited test compute sums for the selected rows. The worker outputs and their official Nano files must remain accessible while running the analysis.
+
+Existing v1 partitioned and AK15-only productions still use `python/link_friend_nano.py PLAN --output-dir NEW_DIR --scratch /tmp/zkou --proxy submit/x509up` and then `load_connected("NEW_DIR/connections.json")`. Old outputs lack the entry ranges. New jobs take the direct path using the mapped v2 plan. A sample with no official Nano, such as private WZR, can still use full or slim output.
 
 When `samples/<datasetname>/<prepid>/filelist` exists, the generator reuses it. Otherwise it queries DAS or lists the signal XRootD directory and writes `filelist` in the same format as Run 2. It writes one JDL per sample under `submit/jdl/` and logs under `submit/log/<datasetname>/<prepid>/`; it does not submit automatically. The proxy comes from `submit/x509up-gen` and is referenced in the JDL as `submit/x509up`.
 
