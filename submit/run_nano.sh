@@ -12,11 +12,6 @@ fi
 : "${NANO_CONDITIONS:?Conditions are not set}"
 : "${NANO_CONTENT:?Event content is not set}"
 : "${NANO_CUSTOMISE:?Customise function is not set}"
-: "${NANO_CODE_COMMIT:?Regenerate the JDL to pin the NanoTuples code revision}"
-if [[ ! "$NANO_CODE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "NANO_CODE_COMMIT must be a full Git commit hash" >&2
-    exit 2
-fi
 if [[ "$NANO_MODE" != mc && "$NANO_MODE" != data ]]; then
     echo "NANO_MODE must be mc or data" >&2
     exit 2
@@ -63,9 +58,7 @@ eval "$(scram runtime -sh)"
 
 mkdir -p PhysicsTools
 git clone https://github.com/hypnotismer/NanoTuples.git PhysicsTools/NanoTuples -b nanov15-finetune-xggg
-git -C PhysicsTools/NanoTuples checkout --detach "$NANO_CODE_COMMIT"
-test "$(git -C PhysicsTools/NanoTuples rev-parse HEAD)" = "$NANO_CODE_COMMIT"
-echo "NanoTuples production revision: $NANO_CODE_COMMIT"
+echo "NanoTuples production revision: $(git -C PhysicsTools/NanoTuples rev-parse HEAD)"
 wget https://zkou.web.cern.ch/tmp/V02_xggg_finetune/model_opset14.onnx \
     -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02_xggg_finetune/model.onnx
 wget https://coli.web.cern.ch/coli/repo/NanoTuples_data/InclParticleTransformer-MD/ak15/V02/model.onnx \

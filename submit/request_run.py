@@ -18,29 +18,6 @@ SAMPLES = PACKAGE / "samples"
 X509UP = SUBMIT / "x509up"
 OUTPUT_ROOT = "root://cceos.ihep.ac.cn:1094//store/user/zkou"
 SAFE_FIELD = re.compile(r"^[A-Za-z0-9_./:+-]+$")
-GIT_BRANCH = "nanov15-finetune-xggg"
-
-
-def code_revision() -> str:
-    """Require committed, published production code before pinning a JDL."""
-    git = ["git", "-C", str(PACKAGE)]
-    paths = ["python", "plugins", "interface", "src", "data",
-             ":(glob)submit/run*.sh", ":(glob)submit/request_run*.py"]
-    dirty = subprocess.run([*git, "diff", "--quiet", "HEAD", "--", *paths]).returncode
-    untracked = subprocess.check_output(
-        [*git, "ls-files", "--others", "--exclude-standard", "--", *paths], text=True,
-    ).strip()
-    if dirty or untracked:
-        raise RuntimeError("Production code has uncommitted changes; commit and push before generating JDLs")
-    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    remote = subprocess.check_output(
-        [*git, "ls-remote", "origin", f"refs/heads/{GIT_BRANCH}"], text=True,
-    ).split()
-    if not remote or remote[0] != revision:
-        raise RuntimeError(f"Local HEAD {revision} differs from GitHub {GIT_BRANCH}; synchronize before generating JDLs")
-    return revision
-
-
 def safe_field(value: str) -> str:
     if not SAFE_FIELD.fullmatch(value):
         raise ValueError(f"Unsupported character in Condor queue value: {value!r}")
@@ -216,7 +193,6 @@ def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: 
               environment: dict[str, str] | None = None, label="full",
               jdl_dir: Path | None = None,
               extra_arguments: dict[str, list[str]] | None = None) -> Path:
-    environment = {**(environment or {}), "NANO_CODE_COMMIT": code_revision()}
     extra_arguments = extra_arguments or {}
     for name, values in extra_arguments.items():
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or len(values) != len(records):

@@ -85,7 +85,7 @@ When `samples/<datasetname>/<prepid>/filelist` exists, the generator reuses it. 
 
 The default custom taggers are the original **AK15 GloParTv2** (`GlobalParticleTransformerV2-AK15`) and **AK15 Xggg finetune** (`GlobalParticleTransformerV2-AK15-Finetuned-Xggg`). They use separate radius-1.5 tag infos, preprocessing and ONNX models from `ak15/V02/` and `ak15/V02_xggg_finetune/`. Output branches start with `AK15Puppi_globalParT2_` and `AK15Puppi_inclParTMDV2_xggg_`. Additional custom AK8 taggers are disabled; standard Nano AK8 content is still produced.
 
-Before writing any full, slim or friend JDL, the generator requires committed production code and verifies that local HEAD equals GitHub branch `nanov15-finetune-xggg`. Each JDL passes that full hash as `NANO_CODE_COMMIT`. The worker creates CMSSW_15_0_10, clones the repository, checks out exactly that commit, logs its hash, downloads the two AK15 models, builds, runs, and copies the output to IHEP EOS. Missing or invalid revision pins abort before production. Regenerate older JDLs before submitting; merely releasing old jobs does not add this pin or rerun completed outputs.
+The worker creates CMSSW_15_0_10, clones the latest `hypnotismer/NanoTuples` branch `nanov15-finetune-xggg`, logs the actual revision, downloads the two AK15 models, builds, runs, and copies the output to IHEP EOS. Jobs do not pin a commit. Commit and push every completed code change to that GitHub branch before submitting or releasing production jobs.
 
 ## Sample scans
 

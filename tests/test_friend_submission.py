@@ -4,7 +4,6 @@ import contextlib
 import fnmatch
 import io
 import json
-import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -163,11 +162,6 @@ class OfficialNanoTests(unittest.TestCase):
 
 
 class PartialInputTests(unittest.TestCase):
-    def setUp(self):
-        pin = patch.object(submission, "code_revision", return_value="1" * 40)
-        pin.start()
-        self.addCleanup(pin.stop)
-
     @staticmethod
     def record(name, count):
         return {"file": [{"name": name, "nevents": count}]}
@@ -244,11 +238,6 @@ class PartialInputTests(unittest.TestCase):
 
 
 class SubmissionTests(unittest.TestCase):
-    def setUp(self):
-        pin = patch.object(submission, "code_revision", return_value="1" * 40)
-        pin.start()
-        self.addCleanup(pin.stop)
-
     def test_each_entry_writes_only_its_own_jdl_mode(self):
         with tempfile.TemporaryDirectory(prefix="test_separate_submission_") as directory:
             base = Path(directory)
@@ -280,7 +269,6 @@ class SubmissionTests(unittest.TestCase):
                     self.assertIn("run-" + mode + "-2024" + script_suffix + ".sh", text)
                     self.assertIn("CustomizedNanoAOD" + script_suffix + "/V0/2024/", text)
                     self.assertFalse(jdl.with_suffix(".json").exists())
-                    self.assertIn("NANO_CODE_COMMIT=" + "1" * 40, text)
                     self.assertIn("7, root://cms-xrd-global.cern.ch//store/" + mode + "/one.root,", text)
                     self.assertNotIn("two.root", text)
                     if kind == "friend":
@@ -298,52 +286,6 @@ class SubmissionTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as error:
                     entry.main()
                 self.assertEqual(error.exception.code, 2)
-
-
-class ProductionRevisionTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="test_nano_revision_")
-        self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name)
-        self.work = self.path / "work"
-        self.work.mkdir()
-        remote = self.path / "origin.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
-        self.git("init", "-q", "-b", submission.GIT_BRANCH)
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.invalid")
-        (self.work / "python").mkdir()
-        self.code = self.work / "python" / "config.py"
-        self.code.write_text("VALUE = 1\n")
-        self.git("add", "python/config.py")
-        self.git("commit", "-qm", "initial")
-        self.git("remote", "add", "origin", str(remote))
-        self.git("push", "-q", "origin", submission.GIT_BRANCH)
-        package = patch.object(submission, "PACKAGE", self.work)
-        package.start()
-        self.addCleanup(package.stop)
-
-    def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.work), *args], text=True).strip()
-
-    def test_clean_published_revision_can_be_pinned(self):
-        self.assertEqual(submission.code_revision(), self.git("rev-parse", "HEAD"))
-
-    def test_changed_production_code_cannot_use_an_old_commit(self):
-        self.code.write_text("VALUE = 2\n")
-        with self.assertRaisesRegex(RuntimeError, "uncommitted"):
-            submission.code_revision()
-
-    def test_untracked_production_code_cannot_be_omitted(self):
-        (self.work / "python" / "new_module.py").write_text("VALUE = 2\n")
-        with self.assertRaisesRegex(RuntimeError, "uncommitted"):
-            submission.code_revision()
-
-    def test_unpublished_commit_cannot_be_submitted(self):
-        self.code.write_text("VALUE = 2\n")
-        self.git("commit", "-qam", "unpublished")
-        with self.assertRaisesRegex(RuntimeError, "differs from GitHub"):
-            submission.code_revision()
 
 
 if __name__ == "__main__":
