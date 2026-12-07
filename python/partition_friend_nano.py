@@ -8,19 +8,143 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 import numpy as np
 import ROOT
 
 try:
-    from . import link_friend_nano as link
+    from .friend_nano import EVENT_KEYS, open_nano, selected_branches
 except ImportError:
-    import link_friend_nano as link
+    from friend_nano import EVENT_KEYS, open_nano, selected_branches
+
+ROOT.PyConfig.IgnoreCommandLineOptions = True
+KEY_TYPE = np.dtype([("run", "<u4"), ("luminosityBlock", "<u4"), ("event", "<u8")])
 
 FORMAT = "NanoTuples-mapped-friend-v2"
 MISSING_TREE = "MissingEvents"
 METADATA = "NanoTuplesFriendCheck"
+
+
+class NoOfficialNano(RuntimeError):
+    """Discovery succeeded, but the requested campaign has no valid candidate."""
+
+
+def lfn(path: str) -> str:
+    path = urlsplit(path).path if path.startswith("root://") else path
+    return "/" + path.lstrip("/")
+
+
+def uri(path: str, redirector: str) -> str:
+    return redirector.rstrip("/") + "/" + path if path.startswith("/store/") else path
+
+
+def official_dataset(path: str) -> str:
+    parts = lfn(path).strip("/").split("/")
+    if len(parts) < 7 or parts[:2] not in (["store", "mc"], ["store", "data"]):
+        return ""
+    return f"/{parts[3]}/{parts[2]}-{parts[5]}/{parts[4]}"
+
+
+class Discovery:
+    def __init__(self, datasets: list[str]):
+        self.datasets = set(datasets)
+        self.cache = {}
+
+    def query(self, relation: str, path: str) -> list[str]:
+        key = (relation, lfn(path))
+        if key not in self.cache:
+            query = f"{relation} file={key[1]} instance=prod/global"
+            result = subprocess.run(
+                ["dasgoclient", "-query", query, "-json", "-limit=0"],
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode:
+                raise RuntimeError(f"DAS failed for {query}: {result.stderr or result.stdout}")
+            rows = json.loads(result.stdout)
+            if not isinstance(rows, list):
+                raise RuntimeError(f"Unexpected DAS response for {query}")
+            self.cache[key] = sorted({
+                item["name"] for row in rows for item in row.get(relation, [])
+                if isinstance(item, dict) and "name" in item
+            })
+        return self.cache[key]
+
+    def valid(self, path: str) -> bool:
+        key = ("valid", path)
+        if key not in self.cache:
+            query = f"file={path} instance=prod/global"
+            result = subprocess.run(
+                ["dasgoclient", "-query", query, "-json", "-limit=0"],
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode:
+                raise RuntimeError(f"DAS failed for {query}: {result.stderr or result.stdout}")
+            rows = json.loads(result.stdout)
+            if not isinstance(rows, list):
+                raise RuntimeError(f"Unexpected DAS response for {query}")
+            records = [item for row in rows for item in row.get("file", [])
+                       if item.get("name") == path]
+            if not records:
+                raise RuntimeError(f"No DBS file metadata for {path}")
+            self.cache[key] = all(item.get("is_file_valid") == 1 and
+                                  item.get("dataset") in self.datasets for item in records)
+        return self.cache[key]
+
+    def candidates(self, miniaod: str) -> list[str]:
+        def keep(paths):
+            return {path for path in paths if official_dataset(path) in self.datasets}
+        found = keep(self.query("child", miniaod))
+        if not found:
+            for parent in self.query("parent", miniaod):
+                if "/AOD/" in parent or "/AODSIM/" in parent:
+                    found.update(keep(self.query("child", parent)))
+        if not found:
+            raise NoOfficialNano(f"No official Nano in {sorted(self.datasets)} for {miniaod}")
+        found = sorted(path for path in found if self.valid(path))
+        if not found:
+            raise NoOfficialNano(f"No valid official Nano for {miniaod}")
+        return found
+
+
+def keys(tree) -> np.ndarray:
+    columns = ROOT.RDataFrame(tree).AsNumpy(list(EVENT_KEYS))
+    result = np.empty(len(columns["event"]), dtype=KEY_TYPE)
+    for name in EVENT_KEYS:
+        values = columns[name]
+        if (values.dtype.kind not in "ui" or np.any(values < 0) or
+                np.any(values > np.iinfo(KEY_TYPE.fields[name][0]).max)):
+            raise RuntimeError(f"Event identifier {name} must be an unsigned-range integer")
+        result[name] = values
+    return result
+
+
+def unique_order(values: np.ndarray, label: str) -> np.ndarray:
+    order = np.argsort(values, kind="stable")
+    sorted_values = values[order]
+    if len(values) > 1 and np.any(sorted_values[1:] == sorted_values[:-1]):
+        raise RuntimeError(f"Duplicate event identifiers in {label}")
+    return order
+
+
+def match(values: np.ndarray, sorted_values: np.ndarray, order: np.ndarray):
+    positions = np.searchsorted(sorted_values, values)
+    valid = positions < len(sorted_values)
+    valid[valid] = sorted_values[positions[valid]] == values[valid]
+    return np.flatnonzero(valid), order[positions[valid]]
+
+
+def open_remote(path: str):
+    source = ROOT.TFile.Open(path, "READ")
+    if not source or source.IsZombie():
+        raise RuntimeError(f"Cannot open NanoAOD: {path}")
+    tree = source.Get("Events")
+    if not tree or not tree.InheritsFrom("TTree"):
+        source.Close()
+        raise RuntimeError(f"NanoAOD has no Events tree: {path}")
+    return source, tree
 
 
 def copy_rows(tree, output, name, entries, branches=None):
@@ -60,31 +184,31 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
         raise ValueError("Input and output must be different files")
     if not official_datasets:
         raise ValueError("Select an exact official Nano dataset before removing standard branches")
-    source, tree = link.open_nano(input_path)
+    source, tree = open_nano(input_path)
     try:
-        branches = link.selected_branches(tree)
+        branches = selected_branches(tree)
         full_branches = {b.GetName() for b in tree.GetListOfBranches()}
         if "PFMET_pt" not in full_branches:
             raise RuntimeError("Input must be a full customized Nano with standard PFMET_pt; "
                                "an old AK15-only friend cannot recover missing branches")
-        values = link.keys(tree)
-        link.unique_order(values, str(input_path))
+        values = keys(tree)
+        unique_order(values, str(input_path))
         if expected_events is not None and len(values) != expected_events:
             raise RuntimeError("Customized Nano event count differs from the production input")
-        discovery = link.Discovery(official_datasets)
+        discovery = Discovery(official_datasets)
         try:
             paths = discovery.candidates(miniaod)
-        except link.NoOfficialNano:
+        except NoOfficialNano:
             paths = []
         covered = np.zeros(len(values), dtype=bool)
         official = []
         groups = []
-        for path in sorted(set(link.uri(p, redirector) for p in paths)):
-            nano, nano_tree = link.open_remote(path)
+        for path in sorted(set(uri(p, redirector) for p in paths)):
+            nano, nano_tree = open_remote(path)
             try:
-                nano_keys = link.keys(nano_tree)
-                order = link.unique_order(nano_keys, path)
-                rows, entries = link.match(values, nano_keys[order], order)
+                nano_keys = keys(nano_tree)
+                order = unique_order(nano_keys, path)
+                rows, entries = match(values, nano_keys[order], order)
                 if covered[rows].any():
                     raise RuntimeError("Official Nano ambiguously matches input events")
                 covered[rows] = True
@@ -102,7 +226,7 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
         matched = np.concatenate(groups) if groups else np.empty(0, dtype=np.int64)
         missing = np.flatnonzero(~covered)
         lumis = Counter((int(v["run"]), int(v["luminosityBlock"])) for v in values[missing])
-        report = {"format": FORMAT, "miniaod": link.lfn(miniaod),
+        report = {"format": FORMAT, "miniaod": lfn(miniaod),
                   "official_datasets": sorted(set(official_datasets)), "official_files": official,
                   "source_uuid": source.GetUUID().AsString(),
                   "event_keys_sha256": hashlib.sha256(values.tobytes()).hexdigest(),
@@ -132,14 +256,14 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                     raise RuntimeError("Cannot copy Nano tag")
             finally:
                 output.Close()
-            check, friend_tree = link.open_nano(produced)
+            check, friend_tree = open_nano(produced)
             try:
-                if (not np.array_equal(link.keys(friend_tree), values[matched]) or
+                if (not np.array_equal(keys(friend_tree), values[matched]) or
                         {b.GetName() for b in friend_tree.GetListOfBranches()} != set(branches)):
                     raise RuntimeError("Saved friend event IDs or branches differ from the input")
                 if len(missing):
                     full_tree = check.Get(MISSING_TREE)
-                    if (not full_tree or not np.array_equal(link.keys(full_tree), values[missing]) or
+                    if (not full_tree or not np.array_equal(keys(full_tree), values[missing]) or
                             {b.GetName() for b in full_tree.GetListOfBranches()} != full_branches):
                         raise RuntimeError("Saved full event IDs or branches differ from the input")
             finally:

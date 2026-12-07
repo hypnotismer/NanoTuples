@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create 2024 NanoTuples JDLs from samples/<datasetname>/<prepid>/dataset."""
+"""Prepare full customized NanoAOD jobs and share submission I/O helpers."""
 
 from __future__ import annotations
 
@@ -18,6 +18,27 @@ SAMPLES = PACKAGE / "samples"
 X509UP = SUBMIT / "x509up"
 OUTPUT_ROOT = "root://cceos.ihep.ac.cn:1094//store/user/zkou"
 SAFE_FIELD = re.compile(r"^[A-Za-z0-9_./:+-]+$")
+GIT_BRANCH = "nanov15-finetune-xggg"
+
+
+def code_revision() -> str:
+    """Require committed, published production code before pinning a JDL."""
+    git = ["git", "-C", str(PACKAGE)]
+    paths = ["python", "plugins", "interface", "src", "data",
+             ":(glob)submit/run*.sh", ":(glob)submit/request_run*.py"]
+    dirty = subprocess.run([*git, "diff", "--quiet", "HEAD", "--", *paths]).returncode
+    untracked = subprocess.check_output(
+        [*git, "ls-files", "--others", "--exclude-standard", "--", *paths], text=True,
+    ).strip()
+    if dirty or untracked:
+        raise RuntimeError("Production code has uncommitted changes; commit and push before generating JDLs")
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    remote = subprocess.check_output(
+        [*git, "ls-remote", "origin", f"refs/heads/{GIT_BRANCH}"], text=True,
+    ).split()
+    if not remote or remote[0] != revision:
+        raise RuntimeError(f"Local HEAD {revision} differs from GitHub {GIT_BRANCH}; synchronize before generating JDLs")
+    return revision
 
 
 def safe_field(value: str) -> str:
@@ -152,39 +173,23 @@ def fill_nevents(directory: Path, records: list[dict], proxy: Path) -> None:
             os.environ["X509_USER_PROXY"] = previous_proxy
 
 
-def official_nano_dataset(dataset: str) -> str:
-    parts = dataset.strip("/").split("/")
-    if len(parts) != 3 or parts[2] not in {"MINIAOD", "MINIAODSIM"}:
-        raise ValueError("Connected friends require a central MiniAOD dataset; use full/slim for private signal")
-    primary, processing, tier = parts
-    if tier == "MINIAODSIM":
-        if "MiniAODv6" not in processing:
-            raise ValueError("Cannot infer the official Nano campaign; pass --official-dataset")
-        processing = processing.replace("MiniAODv6", "NanoAODv15")
-    return f"/{primary}/{processing}/{'NANOAOD' if tier == 'MINIAOD' else 'NANOAODSIM'}"
-
-
-def make_parser(default_output_kind: str = "full") -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def make_parser(description: str = "Prepare full customized NanoAOD jobs") -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("datasetname", help="directory name under samples/")
     parser.add_argument("prepid", help="directory name under samples/<datasetname>/")
-    parser.add_argument("--output-kind", choices=("full", "slim", "friend"), default=default_output_kind)
-    parser.add_argument("--official-dataset", help="official Nano dataset for friend connection; inferred for 2024 MiniAODv6")
     parser.add_argument("--events", type=int, help="maximum events per file")
     parser.add_argument("--max-files", type=int)
     parser.add_argument("--nolog", action="store_true", help="use Run 2 overwritten log names")
     return parser
 
 
-def main(default_output_kind: str = "full") -> None:
-    args = make_parser(default_output_kind).parse_args()
+def read_sample(args) -> tuple[Path, list[str], str]:
     if any(value in {"", ".", ".."} or "/" in value for value in (args.datasetname, args.prepid)):
         raise ValueError("datasetname and prepid must be sample directory names")
     if args.events is not None and args.events < 1:
         raise ValueError("--events must be positive")
     if args.max_files is not None and args.max_files < 1:
         raise ValueError("--max-files must be positive")
-
     safe_field(args.datasetname)
     safe_field(args.prepid)
     directory = SAMPLES / args.datasetname / args.prepid
@@ -194,43 +199,35 @@ def main(default_output_kind: str = "full") -> None:
     datasets = [line.strip() for line in dataset_file.read_text().splitlines() if line.strip()]
     if not datasets:
         raise ValueError(f"Empty dataset file: {dataset_file}")
-    official_datasets = []
-    if args.output_kind == "friend":
-        if any(len(dataset.strip("/").split("/")) != 3 or
-               not dataset.endswith(("/MINIAOD", "/MINIAODSIM")) for dataset in datasets):
-            raise ValueError("Connected friends require central MiniAOD inputs; use full/slim for private signal")
-        if len({dataset.rsplit("/", 1)[1] for dataset in datasets}) != 1:
-            raise ValueError("One friend production cannot mix data and MC datasets")
-        official_datasets = ([args.official_dataset] if args.official_dataset else
-                             sorted({official_nano_dataset(dataset) for dataset in datasets}))
-        if any(not dataset.startswith("/") or not dataset.endswith(("/NANOAOD", "/NANOAODSIM"))
-               for dataset in official_datasets):
-            raise ValueError("--official-dataset must name an official NANOAOD/NANOAODSIM dataset")
-    elif args.official_dataset:
-        raise ValueError("--official-dataset is only used with --output-kind friend")
-    isdata = all(dataset.rstrip("/").endswith("/MINIAOD") for dataset in datasets)
-    expected_tier = "/NANOAOD" if isdata else "/NANOAODSIM"
-    if any(not dataset.endswith(expected_tier) for dataset in official_datasets):
-        raise ValueError("Official Nano data tier differs from the MiniAOD inputs")
-    mode = "data" if isdata else "mc"
-    script_suffix = "" if args.output_kind == "full" else "-" + args.output_kind
-    prog = SUBMIT / f"run-{mode}-2024{script_suffix}.sh"
-    proxy = generate_x509up()
-    all_records = sample_files(directory, proxy)
-    if not all_records:
-        raise RuntimeError(f"Empty filelist: {directory / 'filelist'}")
-    fill_nevents(directory, all_records, proxy)
-    records = all_records[:args.max_files]
+    mode = "data" if all(d.endswith("/MINIAOD") for d in datasets) else "mc"
+    return directory, datasets, mode
 
-    product = "CustomizedNanoAOD" + script_suffix
-    output_dir = "/".join((OUTPUT_ROOT, product, "V0", "2024", "Data" if isdata else "MC", args.datasetname, args.prepid))
+
+def input_records(args, directory: Path, proxy: Path) -> list[dict]:
+    records = sample_files(directory, proxy)
+    if not records:
+        raise RuntimeError(f"Empty filelist: {directory / 'filelist'}")
+    fill_nevents(directory, records, proxy)
+    return records[:args.max_files]
+
+
+def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: Path,
+              product="CustomizedNanoAOD", suffix="", log_subdir=None,
+              environment: dict[str, str] | None = None, label="full",
+              jdl_dir: Path | None = None,
+              extra_arguments: dict[str, list[str]] | None = None) -> Path:
+    environment = {**(environment or {}), "NANO_CODE_COMMIT": code_revision()}
+    extra_arguments = extra_arguments or {}
+    for name, values in extra_arguments.items():
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or len(values) != len(records):
+            raise ValueError(f"Invalid additional queue column: {name}")
+    output_dir = "/".join((OUTPUT_ROOT, product, "V0", "2024", "Data" if mode == "data" else "MC", args.datasetname, args.prepid))
     logdir = SUBMIT / "log" / args.datasetname / args.prepid
-    if args.output_kind == "friend":
-        logdir = logdir / "friend"
+    if log_subdir:
+        logdir = logdir / safe_field(log_subdir)
     logdir.mkdir(parents=True, exist_ok=True)
     rows = []
-    friend_inputs = []
-    for item in records:
+    for index, item in enumerate(records):
         file = item["file"][0]
         name = input_uri(file["name"])
         basename = Path(urlsplit(name).path).name
@@ -239,23 +236,22 @@ def main(default_output_kind: str = "full") -> None:
             nevents = min(args.events, nevents) if nevents > 0 else args.events
         output = safe_field(output_dir + "/" + basename.replace("MiniAODv6", "CustomizedNanoAODv15"))
         logprefix = logdir / ("overwritten" if args.nolog else Path(basename).stem)
-        rows.append(f"{nevents}, {name}, {output}, {logprefix}")
-        if args.output_kind == "friend":
-            friend_inputs.append({"miniaod": file["name"], "friend": output, "expected_events": nevents})
+        extras = "".join(", " + safe_field(values[index]) for values in extra_arguments.values())
+        rows.append(f"{nevents}, {name}, {output}, {logprefix}{extras}")
 
-    jdl_dir = SUBMIT / "jdl"
-    jdl_dir.mkdir(exist_ok=True)
-    suffix = "" if args.output_kind == "full" else "_" + args.output_kind
+    jdl_dir = jdl_dir or SUBMIT / "jdl"
+    jdl_dir.mkdir(parents=True, exist_ok=True)
     jdl = jdl_dir / f"{args.datasetname}_{args.prepid}{suffix}.jdl"
     lines = [
         "Universe = vanilla",
-        f"Executable = {prog}",
+        f"Executable = {executable}",
         "",
         '+ProjectName="cms.org.cern"',
         "",
         f"X509UP = {proxy}",
         "NTHREAD = 8",
-        "Arguments = $(NEVENT) $(NTHREAD) $(FILEIN) $(FILEOUT)",
+        "Arguments = $(NEVENT) $(NTHREAD) $(FILEIN) $(FILEOUT)" +
+        "".join(f" $({name})" for name in extra_arguments),
         "",
         "request_cpus = 8",
         "request_memory = 4096",
@@ -276,30 +272,39 @@ def main(default_output_kind: str = "full") -> None:
         "should_transfer_files = YES",
         f"transfer_input_files = {SUBMIT / 'run_nano.sh'}",
         'transfer_output_files = ""',
-        "Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX from (",
+        "Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX" +
+        "".join(", " + name for name in extra_arguments) + " from (",
         *rows,
         ")",
         "",
     ]
-    if args.output_kind == "friend":
-        selected = ",".join(safe_field(dataset) for dataset in official_datasets)
-        lines.insert(lines.index("request_cpus = 8"),
-                     f'environment = "NANO_OFFICIAL_DATASETS={selected}"')
+    if environment:
+        tokens = []
+        for key, value in environment.items():
+            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) or not re.fullmatch(r"[A-Za-z0-9_./:+,\-]+", value):
+                raise ValueError(f"Unsupported Condor environment value: {key}={value}")
+            tokens.append(f"{key}={value}")
+        lines.insert(lines.index("request_cpus = 8"), f'environment = "{" ".join(tokens)}"')
     jdl.write_text("\n".join(lines))
-    if args.output_kind == "friend":
-        plan = jdl.with_suffix(".json")
-        plan.write_text(json.dumps({"schema_version": 1, "sample": args.datasetname,
-                                    "production": args.prepid, "official_datasets": official_datasets,
-                                    "friend_format": "NanoTuples-mapped-friend-v2",
-                                    "inputs": friend_inputs}, indent=2) + "\n")
-        print(f"Friend connection plan: {plan}")
-        print("Once the jobs finish, pass this plan directly to load_connected().")
-    print(f"Prepared {len(rows)} {mode} {args.output_kind} job(s): {jdl}")
-    print(f"Submit with: condor_submit {jdl.relative_to(SUBMIT)}")
+    print(f"Prepared {len(rows)} {mode} {label} job(s): {jdl}")
+    print(f"Submit with: condor_submit {os.path.relpath(jdl, SUBMIT)}")
+    return jdl
+
+
+def main() -> None:
+    args = make_parser().parse_args()
+    directory, _, mode = read_sample(args)
+    proxy = generate_x509up()
+    records = input_records(args, directory, proxy)
+    write_jdl(args, records, proxy, mode, executable=SUBMIT / f"run-{mode}-2024.sh")
+
+
+def cli(entry) -> None:
+    try:
+        entry()
+    except (ValueError, FileNotFoundError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
+        raise SystemExit(f"error: {error}") from None
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, FileNotFoundError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
-        raise SystemExit(f"error: {error}") from None
+    cli(main)

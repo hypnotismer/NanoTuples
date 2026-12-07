@@ -27,19 +27,36 @@ For 2024 data, `samples/` contains the `MINIv6NANOv15` C-I datasets for JetMET0/
 
 Use `request_run_slim.py` with the same two names for slim output. `--nolog` gives every file the Run 2 `overwritten` log names; the default keeps separate logs. `--events` and `--max-files` are optional. The JDL uses 8 CPUs and 4096 MB of memory, as in Run 2. The runtime limit is four hours.
 
-Use `--output-kind friend` for a checked AK15 friend with full payload for unmatched events:
+Use `request_run_friend.py` with the same two directory names for a checked AK15 friend with full payload for unmatched events:
 
 ```bash
-python3 request_run.py JetMET0 Run2024C-MINIv6NANOv15-v1 --output-kind friend --max-files 1
+python3 request_run_friend.py JetMET0 Run2024C-MINIv6NANOv15-v1 --max-files 1
 ```
+
+For a deterministic roughly one-tenth subset, use the friend entry with `--one-in 10`. To write it into the separate `submit/jdl_0p1/` directory:
+
+```bash
+python3 request_run_friend.py EGamma0 Run2024C-MINIv6NANOv15-v1 --one-in 10 --jdl-dir jdl_0p1
+python3 request_run_friend.py TTto2L2Nu_TuneCP5_13p6TeV_powheg-pythia8 GEN-RunIII2024Summer24MiniAODv6-00002 --one-in 10 --jdl-dir jdl_0p1
+```
+
+For data, this keeps complete lumisections with `luminosityBlock % 10 == 0`, consistently across primary datasets and runs. DBS block lumi metadata identifies every file containing a selected lumi, including lumis split across files; files without selected events are omitted. The sum of per-lumi event counts must agree with the cached full-file count. The JDL embeds each file's lumi ranges and selected event count, so no external selection JSON or worker DBS lumi query is needed. The worker applies `PoolSource.lumisToProcess` before reconstruction, reads the selected lumis without an event limit, and checks the resulting event count before publishing the friend. Input/authentication errors remain fatal. The filtered ROOT `LuminosityBlocks` trees record the selected lumis; downstream luminosity calculation should use their union and the usual certified-lumi mask. The resulting integrated luminosity is not assumed to be exactly one tenth. Data job count can remain much larger than one tenth because a MiniAOD file usually spans several lumis.
+
+For MC, input LFNs are sorted and files at zero-based indices `0, 10, 20, ...` are retained in full. Their original `Runs.genEventSumw` remains suitable for normalization. `--events` is disallowed with `--one-in`; `--max-files`, if supplied, limits the already selected file list. Partial output goes to `CustomizedNanoAOD-friend-1of10/V0/2024/...`, with logs under `friend-1of10/`, so it cannot overwrite full-sample friend output. Without `--jdl-dir`, this option defaults to `submit/jdl_1of10/`. Full and slim submission behavior is unchanged.
+
+The three submission entry points are separate: `request_run.py` prepares full customized NanoAOD, `request_run_slim.py` prepares slim output, and `request_run_friend.py` prepares checked friend output. They share input scanning, event counting and JDL writing helpers. There is no `--output-kind` switch. Official Nano discovery and friend-specific JDL configuration live in `request_run_friend.py`.
+
+Before writing a friend JDL, `request_run_friend.py` obtains the associated official standard NanoAODv15 production series from global DBS, including shared AOD-parent productions. It queries only registered versions of that standard series and tries them in descending numeric version order. Specialised Nano series and independent event samples are outside this query.
+
+For each version it checks `VALID` status, association with the input MiniAOD, and the valid file count. An unavailable or incompatible version produces a warning and the next older registered version is checked. The final output prints the full selected dataset, version, file count and event count, with an explicit fallback warning when an older version is used. Generation fails only when no usable candidate remains, when the production series is ambiguous, or when DBS itself cannot be queried reliably. `--official-dataset` can identify a production series; all registered versions in that series are still tried newest first.
 
 Friend jobs use `run-mc-2024-friend.sh` or `run-data-2024-friend.sh`, write a JDL with a `_friend` suffix, and put logs in the sample's `friend/` log directory. ROOT files go under `CustomizedNanoAOD-friend/V0/2024/...`; the default full and existing slim paths are unchanged.
 
 The friend worker first produces the same full customized NanoAOD, then runs `python/partition_friend_nano.py` **before deleting the full file**. It discovers valid files in the exact official dataset passed by the JDL and compares every `(run, luminosityBlock, event)` with integer precision. The output ROOT file contains:
 
-- `Events`: only events found exactly once in official Nano, with event IDs and all configured AK15 reco/gen collections, counters and tagger outputs. Standard Nano branches and the extra AK8 scores are omitted here.
-- `MissingEvents`: only events absent from official Nano, retaining **every Events branch** from the full customized Nano, including standard variables, AK15 and additional AK8 outputs. This tree is omitted when every event is covered.
-- `NanoTuplesFriendCheck`: the exact official datasets, consulted file UUIDs, input provenance, checked counts and missing lumi counts. `Runs`, `LuminosityBlocks` and `tag` retain the original input metadata; `MetaData` and `ParameterSets` are omitted.
+- `Events`: only events found exactly once in official Nano, with event IDs and all configured AK15 reco/gen collections, counters and tagger outputs. Standard Nano branches are omitted here.
+- `MissingEvents`: only events absent from official Nano, retaining **every Events branch** from the full customized Nano, including standard variables and both AK15 tagger outputs. This tree is omitted when every event is covered.
+- `NanoTuplesFriendCheck`: the format identifier, exact official datasets and file URLs, consulted file UUIDs, matched entry intervals, input provenance, checked counts and missing lumi counts. `Runs`, `LuminosityBlocks` and `tag` retain the original input metadata; `MetaData` and `ParameterSets` are omitted.
 
 `Events.GetEntries() + MissingEvents.GetEntries()` equals the original event count; no event is dropped. A single TTree cannot remove branches only for selected rows, hence the two trees. Zero-AK15 events are retained. Ambiguous/duplicate event IDs and DAS or file-read failures abort without publishing a reduced output. The input full Nano is deleted by the worker only after output validation succeeds. An AK15-only file from an older production cannot reconstruct missing standard branches.
 
@@ -52,29 +69,23 @@ python3 python/partition_friend_nano.py nano.root nano_friend.root \
   --scratch /tmp/zkou
 ```
 
-`python/friend_nano.py` remains available for legacy all-event AK15-only extraction. Its outputs still require strict validation by the connection stage; they contain no full-payload fallback. Existing old JDLs must be regenerated to pass `NANO_OFFICIAL_DATASETS` to the checked worker.
+`python/friend_nano.py` remains available for legacy all-event AK15-only extraction. It does not perform official-Nano matching or preserve full-payload fallback. New friend production uses the checked partitioner above. Existing old JDLs must be regenerated to pass `NANO_OFFICIAL_DATASETS` to the checked worker.
 
 Friend production still needs temporary disk space for the full NanoAOD. Keep the production configuration, repository revision, model versions, and MiniAOD file list alongside the production records. WZR signal without official Nano should continue to use full or slim output.
 
-### Read completed friend jobs
+### Friend output metadata
 
-Use the JSON plan that `request_run.py` writes alongside the JDL. The worker matches the three event identifiers once, orders the matched AK15 rows by official file and entry, and stores the corresponding half-open entry intervals and official file UUIDs in `NanoTuplesFriendCheck`. Consecutive official entries share one interval. For unmatched events the worker keeps the full payload in `MissingEvents`. These choices are fixed to the official files available during production.
+The worker matches the three event identifiers once and writes `NanoTuplesFriendCheck` as a JSON-encoded `TObjString` inside each ROOT output. Its format remains `NanoTuples-mapped-friend-v2`. `official_files` records each official file's `uri`, `uuid`, total `events`, `matched_events` and half-open entry `ranges` (`[start, stop)`). The matched rows in `Events` follow the order of `official_files` and their ranges. Unmatched rows retain their complete payload in `MissingEvents`.
 
-```python
-from PhysicsTools.NanoTuples.link_friend_nano import load_connected
+Each ROOT output also records its source MiniAOD, total/matched/missing counts and missing lumi counts. The mapping refers to the official files available during production. The source `Runs`, `LuminosityBlocks` and `tag` are preserved for the complete input, including matched and missing events.
 
-sample = load_connected("submit/jdl/EGamma0_Run2024C-MINIv6NANOv15-v1_friend.json")
-df = sample.dataframe().Filter("ak15.nAK15Puppi > 0 && PFMET_pt > 100")
-df.Snapshot("Events", "selected.root", ["run", "luminosityBlock", "event", "PFMET_pt"])
-```
-
-The loader reads the map from each worker output, checks production counts and rejects overlapping official entry ranges. If two full fallback trees share a run/lumi, it checks their stored event IDs for duplicates. ROOT reads requested columns directly from the recorded entries and checks UUIDs on file changes. The same dataframe includes the full rows from `MissingEvents`. For normalization, use the worker's source `Runs` once per complete MiniAOD, including its matched and missing events. For an event-limited test compute sums for the selected rows. The worker outputs and their official Nano files must remain accessible while running the analysis.
-
-Existing v1 partitioned and AK15-only productions still use `python/link_friend_nano.py PLAN --output-dir NEW_DIR --scratch /tmp/zkou --proxy submit/x509up` and then `load_connected("NEW_DIR/connections.json")`. Old outputs lack the entry ranges. New jobs take the direct path using the mapped v2 plan. A sample with no official Nano, such as private WZR, can still use full or slim output.
+The submission generator writes only a JDL, including for friend mode. There is no external friend JSON manifest, connection/finalization step, or analysis loader in this repository.
 
 When `samples/<datasetname>/<prepid>/filelist` exists, the generator reuses it. Otherwise it queries DAS or lists the signal XRootD directory and writes `filelist` in the same format as Run 2. It writes one JDL per sample under `submit/jdl/` and logs under `submit/log/<datasetname>/<prepid>/`; it does not submit automatically. The proxy comes from `submit/x509up-gen` and is referenced in the JDL as `submit/x509up`.
 
-The worker creates CMSSW_15_0_10, clones `hypnotismer/NanoTuples` branch `nanov15-finetune-xggg`, downloads the AK15 xggg and AK8 ONNX models, builds, runs, and copies the output to IHEP EOS. The slim and friend workers use `python/slim_nano.py` and `python/partition_friend_nano.py` from that GitHub branch, so push postprocessing changes there before submitting those jobs.
+The default custom taggers are the original **AK15 GloParTv2** (`GlobalParticleTransformerV2-AK15`) and **AK15 Xggg finetune** (`GlobalParticleTransformerV2-AK15-Finetuned-Xggg`). They use separate radius-1.5 tag infos, preprocessing and ONNX models from `ak15/V02/` and `ak15/V02_xggg_finetune/`. Output branches start with `AK15Puppi_globalParT2_` and `AK15Puppi_inclParTMDV2_xggg_`. Additional custom AK8 taggers are disabled; standard Nano AK8 content is still produced.
+
+Before writing any full, slim or friend JDL, the generator requires committed production code and verifies that local HEAD equals GitHub branch `nanov15-finetune-xggg`. Each JDL passes that full hash as `NANO_CODE_COMMIT`. The worker creates CMSSW_15_0_10, clones the repository, checks out exactly that commit, logs its hash, downloads the two AK15 models, builds, runs, and copies the output to IHEP EOS. Missing or invalid revision pins abort before production. Regenerate older JDLs before submitting; merely releasing old jobs does not add this pin or rerun completed outputs.
 
 ## Sample scans
 

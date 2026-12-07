@@ -4,8 +4,8 @@ from PhysicsTools.NanoTuples.ak8_cff import addCustomTaggerAK8
 
 _default_cfg = {
     'addAK15': True,
-    'customAK8Taggers': ['GlobalParticleTransformerV3FullScore'],
-    'customAK15Taggers': ['GlobalParticleTransformerV2-AK15-Finetuned-Xggg'],
+    'customAK8Taggers': [],
+    'customAK15Taggers': ['GlobalParticleTransformerV2-AK15', 'GlobalParticleTransformerV2-AK15-Finetuned-Xggg'],
 
     'keepBranchMap': {
         'GlobalParticleTransformerV2': [

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 4 ]]; then
-    echo "Usage: $0 <events> <threads> <input> <output-root-url>" >&2
+if [[ $# -ne 4 && $# -ne 5 ]]; then
+    echo "Usage: $0 <events> <threads> <input> <output-root-url> [lumi-ranges]" >&2
     exit 2
 fi
 
@@ -12,6 +12,11 @@ fi
 : "${NANO_CONDITIONS:?Conditions are not set}"
 : "${NANO_CONTENT:?Event content is not set}"
 : "${NANO_CUSTOMISE:?Customise function is not set}"
+: "${NANO_CODE_COMMIT:?Regenerate the JDL to pin the NanoTuples code revision}"
+if [[ ! "$NANO_CODE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "NANO_CODE_COMMIT must be a full Git commit hash" >&2
+    exit 2
+fi
 if [[ "$NANO_MODE" != mc && "$NANO_MODE" != data ]]; then
     echo "NANO_MODE must be mc or data" >&2
     exit 2
@@ -28,6 +33,20 @@ events=$1
 threads=$2
 filein=$3
 fileout=$4
+lumis=${5:-}
+driver_events=$events
+if [[ -n "$lumis" ]]; then
+    if [[ "$NANO_MODE" != data || "$NANO_OUTPUT_KIND" != friend ]]; then
+        echo "Lumi selection is only supported by data friend jobs" >&2
+        exit 2
+    fi
+    if [[ ! "$lumis" =~ ^[0-9]+:[0-9]+-[0-9]+:[0-9]+(\+[0-9]+:[0-9]+-[0-9]+:[0-9]+)*$ ]]; then
+        echo "Invalid lumi selection: $lumis" >&2
+        exit 2
+    fi
+    # Process complete selected lumis; check their DBS event count afterwards.
+    driver_events=-1
+fi
 
 workdir=${_CONDOR_SCRATCH_DIR:-$PWD}
 cd "$workdir"
@@ -44,10 +63,13 @@ eval "$(scram runtime -sh)"
 
 mkdir -p PhysicsTools
 git clone https://github.com/hypnotismer/NanoTuples.git PhysicsTools/NanoTuples -b nanov15-finetune-xggg
+git -C PhysicsTools/NanoTuples checkout --detach "$NANO_CODE_COMMIT"
+test "$(git -C PhysicsTools/NanoTuples rev-parse HEAD)" = "$NANO_CODE_COMMIT"
+echo "NanoTuples production revision: $NANO_CODE_COMMIT"
 wget https://zkou.web.cern.ch/tmp/V02_xggg_finetune/model_opset14.onnx \
     -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02_xggg_finetune/model.onnx
-wget https://coli.web.cern.ch/coli/repo/NanoTuples_data/InclParticleTransformer-MD/ak8/V03FullScore/model_full_score.onnx \
-    -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak8/V03FullScore/model_full_score.onnx
+wget https://coli.web.cern.ch/coli/repo/NanoTuples_data/InclParticleTransformer-MD/ak15/V02/model.onnx \
+    -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02/model.onnx
 
 scram b -j "$threads"
 
@@ -59,7 +81,7 @@ fi
 
 cmsDriver.py \
     "$mode_flag" \
-    -n "$events" \
+    -n "$driver_events" \
     --nThreads "$threads" \
     --python_filename "$workdir/nano_cfg.py" \
     --eventcontent "$NANO_CONTENT" \
@@ -72,6 +94,15 @@ cmsDriver.py \
     --filein "$filein" \
     --fileout "file:$workdir/nano.root" \
     --no_exec
+
+if [[ -n "$lumis" ]]; then
+    python3 - "$workdir/nano_cfg.py" "$lumis" <<'LUMIPY'
+import sys
+with open(sys.argv[1], "a") as config:
+    config.write("\nprocess.source.lumisToProcess = cms.untracked.VLuminosityBlockRange(*" +
+                 repr(sys.argv[2].split("+")) + ")\n")
+LUMIPY
+fi
 
 cmsRun "$workdir/nano_cfg.py"
 test -s "$workdir/nano.root"
