@@ -59,6 +59,16 @@ eval "$(scram runtime -sh)"
 mkdir -p PhysicsTools
 git clone https://github.com/hypnotismer/NanoTuples.git PhysicsTools/NanoTuples -b nanov15-finetune-xggg
 echo "NanoTuples production revision: $(git -C PhysicsTools/NanoTuples rev-parse HEAD)"
+
+# Official CMSSW fix for null transport information in XRootD error reports.
+# cms-sw/cmssw#51162, backport of #49704; keep CMSSW_15_0_10 otherwise unchanged.
+mkdir -p Utilities/XrdAdaptor
+cp -r "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/BuildFile.xml" \
+      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/interface" \
+      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/src" \
+      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/plugins" Utilities/XrdAdaptor/
+patch --batch -p1 < PhysicsTools/NanoTuples/patches/xrdadaptor-pointer-safety.patch
+
 wget https://zkou.web.cern.ch/tmp/V02_xggg_finetune/model_opset14.onnx \
     -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02_xggg_finetune/model.onnx
 wget https://coli.web.cern.ch/coli/repo/NanoTuples_data/InclParticleTransformer-MD/ak15/V02/model.onnx \
