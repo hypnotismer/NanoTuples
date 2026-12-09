@@ -70,6 +70,22 @@ DATASET = "/EGamma0/Run2024C-MINIv6NANOv15-v1/NANOAOD"
 MINI = "/store/data/Run2024C/EGamma0/MINIAOD/Test/1/mini.root"
 
 
+def write_full(path, events):
+    write_tree(path, events, custom=True, mc=True)
+    root = ROOT.TFile.Open(str(path), "UPDATE")
+    tree = root.Get("Events")
+    met, weight = array("f", [0]), array("f", [0])
+    mb = tree.Branch("PFMET_pt", met, "PFMET_pt/F")
+    wb = tree.Branch("genWeight", weight, "genWeight/F")
+    for entry in range(tree.GetEntries()):
+        tree.GetEntry(entry)
+        met[0] = int(tree.event) % 100 + 2000
+        weight[0] = entry - 0.5
+        mb.Fill()
+        wb.Fill()
+    tree.Write("", ROOT.TObject.kOverwrite)
+    root.Close()
+
 class PartitionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="test_partition_nano_")
@@ -77,26 +93,10 @@ class PartitionTests(unittest.TestCase):
         self.events = [BASE_EVENT + i for i in (1, 2, 3)]
         self.full = self.path / "full.root"
         self.output = self.path / "friend.root"
-        self.write_full(self.events)
+        write_full(self.full, self.events)
 
     def tearDown(self):
         self.temp.cleanup()
-
-    def write_full(self, events):
-        write_tree(self.full, events, custom=True, mc=True)
-        root = ROOT.TFile.Open(str(self.full), "UPDATE")
-        tree = root.Get("Events")
-        met, weight = array("f", [0]), array("f", [0])
-        mb = tree.Branch("PFMET_pt", met, "PFMET_pt/F")
-        wb = tree.Branch("genWeight", weight, "genWeight/F")
-        for entry in range(tree.GetEntries()):
-            tree.GetEntry(entry)
-            met[0] = int(tree.event) % 100 + 2000
-            weight[0] = entry - 0.5
-            mb.Fill()
-            wb.Fill()
-        tree.Write("", ROOT.TObject.kOverwrite)
-        root.Close()
 
     def official(self, name, events):
         path = self.path / (name + ".root")
@@ -234,7 +234,7 @@ class PartitionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Duplicate event identifiers"):
             self.produce([nano])
         self.assertFalse(self.output.exists())
-        self.write_full(duplicate)
+        write_full(self.full, duplicate)
         with self.assertRaisesRegex(RuntimeError, "Duplicate event identifiers"):
             self.produce([])
         self.assertFalse(self.output.exists())

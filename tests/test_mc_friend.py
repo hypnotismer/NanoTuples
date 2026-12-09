@@ -1,0 +1,209 @@
+"""Exercise the MC production entry point with physical EDM and Nano entries."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import ROOT
+
+from test_partition_friend_nano import BASE_EVENT, write_full, write_tree
+import friend_dbs
+import mc_friend
+import partition_friend_nano as part
+
+
+MINI_DIR = "/store/mc/SummerMiniAODv6/TT/MINIAODSIM/Test-v2/0000/"
+NANO_DIR = "/store/mc/SummerNanoAODv15/TT/NANOAODSIM/150X_test-v3/0000/"
+A, B, C = [MINI_DIR + letter + ".root" for letter in "ABC"]
+N1, N2 = [NANO_DIR + letter + ".root" for letter in "XY"]
+TARGET = friend_dbs.dataset_from_lfn(N1)
+
+
+class Catalogue:
+    def __init__(self):
+        self.records = {}
+        self.children = []
+        self.parents = {}
+        self.lumis = {}
+        self.targets = [TARGET]
+        self.queries = []
+
+    def get(self, api, **params):
+        self.queries.append((api, params))
+        names = params.get("logical_file_name")
+        if api == "datasetchildren":
+            return [{"child_dataset": target} for target in self.targets]
+        if api == "filechildren" and names == A:
+            return [{"logical_file_name": A, "child_logical_file_name": path} for path in self.children]
+        if api == "fileparents":
+            return [{"logical_file_name": names, "parent_logical_file_name": p} for p in self.parents[names]]
+        if api == "files" and params["validFileOnly"] == 0:
+            return [self.records[name] for name in names if name in self.records]
+        if api == "filelumis" and params["validFileOnly"] == 0:
+            return [{"logical_file_name": n, **r} for n in names for r in self.lumis.get(n, [])]
+        raise AssertionError((api, params))
+
+
+def lumi(run, section, count):
+    return {"run_num": run, "lumi_section_num": section, "event_count": count}
+
+
+class MCFriendTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ROOT.gSystem.Load("libFWCoreFWLite")
+        ROOT.FWLiteEnabler.enable()
+        ROOT.gInterpreter.Declare('#include "DataFormats/Provenance/interface/EventAuxiliary.h"')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.custom = self.directory / "custom.root"
+        self.output = self.directory / "friend.root"
+        self.db = Catalogue()
+        db_patch = patch.object(mc_friend, "DBSReader", return_value=self.db)
+        uri_patch = patch.object(mc_friend, "uri", side_effect=lambda lfn, _: str(self.path(lfn)))
+        db_patch.start()
+        uri_patch.start()
+        self.addCleanup(db_patch.stop)
+        self.addCleanup(uri_patch.stop)
+
+    def path(self, lfn):
+        return self.directory / Path(lfn).name
+
+    def register(self, lfn, count, valid=1):
+        self.db.records[lfn] = {"logical_file_name": lfn, "event_count": count,
+                                "is_file_valid": valid, "dataset": friend_dbs.dataset_from_lfn(lfn),
+                                "file_size": self.path(lfn).stat().st_size}
+
+    def mini(self, name, numbers, *, run=1, section=2, valid=1):
+        f = ROOT.TFile.Open(str(self.path(name)), "RECREATE")
+        tree = ROOT.TTree("Events", "Events")
+        aux = ROOT.edm.EventAuxiliary()
+        tree.Branch("EventAuxiliary", aux)
+        for value in numbers:
+            aux.id().__assign__(ROOT.edm.EventID(run, section, value))
+            tree.Fill()
+        tree.Write()
+        f.Close()
+        self.register(name, len(numbers), valid)
+        self.db.lumis[name] = [lumi(run, section, len(numbers))]
+
+    def nano(self, name, numbers, parents):
+        write_tree(self.path(name), numbers)
+        self.register(name, len(numbers))
+        self.db.children.append(name)
+        self.db.parents[name] = parents
+
+    def produce(self, numbers, **options):
+        write_full(self.custom, numbers)
+        return part.partition(self.custom, self.output, miniaod=A, official_datasets=[TARGET], **options)
+
+    def check_output(self, result, numbers):
+        root, tree = part.open_nano(self.output)
+        try:
+            self.assertFalse(root.Get("MissingEvents"))
+            self.assertFalse(tree.GetBranch("PFMET_pt"))
+            self.assertTrue(tree.GetBranch("AK15Puppi_inclParTMDV2_xggg_probXggg"))
+            self.assertEqual(list(map(int, part.keys(tree)["event"])), numbers)
+            self.assertEqual(result, json.loads(str(root.Get(part.METADATA).GetString())))
+            self.assertEqual(result["friend_events"] + result["dropped_events"], result["events"])
+            self.assertEqual(result["full_events"], 0)
+            from_map = []
+            for file in result["official_files"]:
+                ref, events = part.open_nano(file["uri"])
+                try:
+                    self.assertEqual(ref.GetUUID().AsString(), file["uuid"])
+                    for start, stop in file["ranges"]:
+                        for index in range(start, stop):
+                            events.GetEntry(index)
+                            from_map.append(int(events.event))
+                finally:
+                    ref.Close()
+            self.assertEqual(from_map, numbers)
+        finally:
+            root.Close()
+
+    def test_filtered_source_and_duplicates_within_and_across_nanos(self):
+        x = [BASE_EVENT + i for i in range(12)]
+        self.mini(A, x[:9] + [x[1]])  # The duplicate is outside the customized prefix.
+        self.nano(N1, [x[2], x[3], x[3], x[0], x[1], x[4]], [A])
+        self.nano(N2, [x[6], x[4], x[8], x[7]], [A])
+        custom = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[6], x[9]]
+        result = self.produce(custom, expected_events=10)
+        self.assertEqual(result["raw_mini_events"], 10)
+        self.assertEqual(result["dropped_by_reason"],
+                         dict(source_missing=1, source_duplicate=1, customized_duplicate=2,
+                              no_nano_match=1, multiple_nano_entries=2))
+        self.check_output(result, [x[2], x[0]])
+
+    def test_all_coparents_even_unsubmitted_and_shortcut_disjoint_run_lumi(self):
+        self.mini(A, [1, 2, 3, 4])
+        self.mini(B, [2, 99])  # Shares (1,2), but only K=2.
+        self.mini(C, [1], run=3, section=2, valid=0)
+        self.path(C).unlink()  # Cannot be opened; its complete lumi list excludes it.
+        self.nano(N1, [2, 4], [A, B, C])
+        self.nano(N2, [3, 1], [A, B])
+        result = self.produce([1, 2, 3, 4])
+        self.assertEqual(result["other_parent_files"], 2)
+        self.assertEqual(result["other_parent_events_trees_read"], 1)
+        self.assertEqual(result["dropped_by_reason"]["key_in_other_parent"], 1)
+        self.check_output(result, [4, 3, 1])
+
+    def test_incomplete_metadata_cannot_exclude_other_parent(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [2, 5])
+        self.nano(N1, [1, 2], [A, B])
+        for bad in [[], [lumi(8, 8, 1)], [lumi(8, 8, 1)] * 2, [lumi(8, 8, None)]]:
+            with self.subTest(lumis=bad):
+                self.db.lumis[B] = bad
+                result = self.produce([1, 2])
+                self.assertEqual(result["other_parent_events_trees_read"], 1)
+                self.check_output(result, [1])
+        self.db.records[B]["is_file_valid"] = 0
+        result = self.produce([1, 2])
+        self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 2)
+        self.check_output(result, [])
+
+    def test_missing_or_non_direct_parents_only_drop_their_rows(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1], [A])
+        self.nano(N2, [2], [])
+        for parents in ([], [B], [A, "/store/mc/a/b/AODSIM/v/0/x.root"], [A, B]):
+            with self.subTest(parents=parents):
+                self.db.parents[N2] = parents
+                result = self.produce([1, 2])
+                self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 1)
+                self.check_output(result, [1])
+        self.db.targets.clear()
+        result = self.produce([1, 2])
+        self.check_output(result, [])
+        self.assertEqual(result["official_files"], [])
+
+    def test_empty_valid_nano_or_only_invalid_child(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [], [A])
+        self.nano(N2, [1, 2], [A])
+        self.db.records[N2]["is_file_valid"] = 0
+        result = self.produce([1, 2])
+        self.assertEqual(len(result["official_files"]), 1)
+        self.assertEqual(result["dropped_by_reason"]["no_nano_match"], 2)
+        self.check_output(result, [])
+
+    def test_unread_valid_file_or_failed_dbs_does_not_publish(self):
+        self.mini(A, [1])
+        self.mini(B, [1])
+        self.nano(N1, [1], [A, B])
+        for name in (B, N1, A):
+            self.db.records[name]["event_count"] += 1
+            with self.assertRaisesRegex(RuntimeError, "differs from DBS"):
+                self.produce([1])
+            self.assertFalse(self.output.exists())
+            self.db.records[name]["event_count"] -= 1
+        with patch.object(self.db, "get", side_effect=RuntimeError("DBS unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "DBS unavailable"):
+                self.produce([1])
+        self.assertFalse(self.output.exists())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep AK15-only rows covered by official Nano and full rows for missing events."""
+"""Write verified AK15 friend rows and preserve unmatched data rows in full."""
 
 from __future__ import annotations
 
@@ -10,18 +10,20 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-from urllib.parse import urlsplit
 
 import numpy as np
 import ROOT
 
 try:
-    from .friend_nano import EVENT_KEYS, open_nano, selected_branches
+    from .friend_dbs import dataset_from_lfn as official_dataset, lfn, uri
+    from .friend_nano import keys, official_record, open_nano, selected_branches
+    from .mc_friend import select_mc
 except ImportError:
-    from friend_nano import EVENT_KEYS, open_nano, selected_branches
+    from friend_dbs import dataset_from_lfn as official_dataset, lfn, uri
+    from friend_nano import keys, official_record, open_nano, selected_branches
+    from mc_friend import select_mc
 
 ROOT.PyConfig.IgnoreCommandLineOptions = True
-KEY_TYPE = np.dtype([("run", "<u4"), ("luminosityBlock", "<u4"), ("event", "<u8")])
 
 FORMAT = "NanoTuples-mapped-friend-v2"
 MISSING_TREE = "MissingEvents"
@@ -30,22 +32,6 @@ METADATA = "NanoTuplesFriendCheck"
 
 class NoOfficialNano(RuntimeError):
     """Discovery succeeded, but the requested campaign has no valid candidate."""
-
-
-def lfn(path: str) -> str:
-    path = urlsplit(path).path if path.startswith("root://") else path
-    return "/" + path.lstrip("/")
-
-
-def uri(path: str, redirector: str) -> str:
-    return redirector.rstrip("/") + "/" + path if path.startswith("/store/") else path
-
-
-def official_dataset(path: str) -> str:
-    parts = lfn(path).strip("/").split("/")
-    if len(parts) < 7 or parts[:2] not in (["store", "mc"], ["store", "data"]):
-        return ""
-    return f"/{parts[3]}/{parts[2]}-{parts[5]}/{parts[4]}"
 
 
 class Discovery:
@@ -109,18 +95,6 @@ class Discovery:
         return found
 
 
-def keys(tree) -> np.ndarray:
-    columns = ROOT.RDataFrame(tree).AsNumpy(list(EVENT_KEYS))
-    result = np.empty(len(columns["event"]), dtype=KEY_TYPE)
-    for name in EVENT_KEYS:
-        values = columns[name]
-        if (values.dtype.kind not in "ui" or np.any(values < 0) or
-                np.any(values > np.iinfo(KEY_TYPE.fields[name][0]).max)):
-            raise RuntimeError(f"Event identifier {name} must be an unsigned-range integer")
-        result[name] = values
-    return result
-
-
 def unique_order(values: np.ndarray, label: str) -> np.ndarray:
     order = np.argsort(values, kind="stable")
     sorted_values = values[order]
@@ -177,6 +151,35 @@ def copy_rows(tree, output, name, entries, branches=None):
     return copied
 
 
+def select_data(values, miniaod, official_datasets, redirector):
+    discovery = Discovery(official_datasets)
+    try:
+        paths = discovery.candidates(miniaod)
+    except NoOfficialNano:
+        paths = []
+    covered = np.zeros(len(values), dtype=bool)
+    official = []
+    groups = []
+    for path in sorted(set(uri(p, redirector) for p in paths)):
+        nano, nano_tree = open_remote(path)
+        try:
+            nano_keys = keys(nano_tree)
+            order = unique_order(nano_keys, path)
+            rows, entries = match(values, nano_keys[order], order)
+            if covered[rows].any():
+                raise RuntimeError("Official Nano ambiguously matches input events")
+            covered[rows] = True
+            entry_order = np.argsort(entries)
+            groups.append(rows[entry_order])
+            entries = entries[entry_order]
+            official.append(official_record(path, nano.GetUUID().AsString(), len(nano_keys), entries))
+        finally:
+            nano.Close()
+    matched = np.concatenate(groups) if groups else np.empty(0, dtype=np.int64)
+    missing = np.flatnonzero(~covered)
+    return matched, missing, official
+
+
 def partition(input_path: Path, output_path: Path, *, miniaod: str,
               official_datasets: list[str], redirector="root://cms-xrd-global.cern.ch/",
               scratch: Path | None = None, expected_events: int | None = None) -> dict:
@@ -187,44 +190,25 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
     source, tree = open_nano(input_path)
     try:
         branches = selected_branches(tree)
+        source_dataset = official_dataset(miniaod)
+        is_mc = source_dataset.endswith("/MINIAODSIM")
+        tier = "/NANOAODSIM" if is_mc else "/NANOAOD"
+        if not all(d.endswith(tier) for d in official_datasets):
+            raise ValueError("Official dataset tier does not match the source Mini")
         full_branches = {b.GetName() for b in tree.GetListOfBranches()}
-        if "PFMET_pt" not in full_branches:
+        if not is_mc and "PFMET_pt" not in full_branches:
             raise RuntimeError("Input must be a full customized Nano with standard PFMET_pt; "
                                "an old AK15-only friend cannot recover missing branches")
         values = keys(tree)
-        unique_order(values, str(input_path))
-        if expected_events is not None and len(values) != expected_events:
-            raise RuntimeError("Customized Nano event count differs from the production input")
-        discovery = Discovery(official_datasets)
-        try:
-            paths = discovery.candidates(miniaod)
-        except NoOfficialNano:
-            paths = []
-        covered = np.zeros(len(values), dtype=bool)
-        official = []
-        groups = []
-        for path in sorted(set(uri(p, redirector) for p in paths)):
-            nano, nano_tree = open_remote(path)
-            try:
-                nano_keys = keys(nano_tree)
-                order = unique_order(nano_keys, path)
-                rows, entries = match(values, nano_keys[order], order)
-                if covered[rows].any():
-                    raise RuntimeError("Official Nano ambiguously matches input events")
-                covered[rows] = True
-                entry_order = np.argsort(entries)
-                groups.append(rows[entry_order])
-                entries = entries[entry_order]
-                # Half-open intervals describe the exact official rows, including gaps.
-                starts = np.r_[0, 1 + np.flatnonzero(np.diff(entries) != 1)] if len(entries) else []
-                stops = np.r_[starts[1:], len(entries)] if len(entries) else []
-                ranges = [[int(entries[a]), int(entries[b - 1]) + 1] for a, b in zip(starts, stops)]
-                official.append({"uri": path, "uuid": nano.GetUUID().AsString(),
-                                 "events": len(nano_keys), "matched_events": len(rows), "ranges": ranges})
-            finally:
-                nano.Close()
-        matched = np.concatenate(groups) if groups else np.empty(0, dtype=np.int64)
-        missing = np.flatnonzero(~covered)
+        if is_mc:
+            matched, official, extra = select_mc(values, miniaod, official_datasets, redirector, expected_events)
+            missing = np.empty(0, dtype=np.int64)
+        else:
+            unique_order(values, str(input_path))
+            if expected_events is not None and len(values) != expected_events:
+                raise RuntimeError("Customized Nano event count differs from the production input")
+            matched, missing, official = select_data(values, miniaod, official_datasets, redirector)
+            extra = {}
         lumis = Counter((int(v["run"]), int(v["luminosityBlock"])) for v in values[missing])
         report = {"format": FORMAT, "miniaod": lfn(miniaod),
                   "official_datasets": sorted(set(official_datasets)), "official_files": official,
@@ -232,7 +216,7 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                   "event_keys_sha256": hashlib.sha256(values.tobytes()).hexdigest(),
                   "events": len(values), "friend_events": len(matched), "full_events": len(missing),
                   "missing_lumis": [{"run": run, "luminosityBlock": lumi, "events": count}
-                                    for (run, lumi), count in sorted(lumis.items())]}
+                                    for (run, lumi), count in sorted(lumis.items())], **extra}
         with tempfile.TemporaryDirectory(prefix="nano_partition_", dir=output_path.parent) as directory:
             produced = Path(directory) / output_path.name
             output = ROOT.TFile.Open(str(produced), "RECREATE", "", source.GetCompressionSettings())
@@ -287,8 +271,9 @@ def main():
     result = partition(args.input, args.output, miniaod=args.miniaod,
                        official_datasets=args.official_dataset, redirector=args.redirector,
                        scratch=args.scratch, expected_events=args.expected_events)
-    print(f"Checked friend: {result['events']} total Events; "
-          f"{result['friend_events']} AK15-only, {result['full_events']} full in {MISSING_TREE}", flush=True)
+    outcome = (f"{result['dropped_events']} dropped {result['dropped_by_reason']}"
+               if "dropped_events" in result else f"{result['full_events']} full in {MISSING_TREE}")
+    print(f"Checked friend: {result['events']} customized rows, {result['friend_events']} AK15-only, {outcome}", flush=True)
 
 
 if __name__ == "__main__":

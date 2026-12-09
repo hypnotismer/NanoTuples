@@ -99,6 +99,27 @@ Data (Summer24, MiniAODv6):
 cmsDriver.py --python_filename test_nanoTuples_data2024.py --eventcontent NANOAOD --customise PhysicsTools/NanoTuples/nanoTuples_cff.nanoTuples_customizeData --datatier NANOAOD --fileout file:nano_data2024.root --conditions 150X_dataRun3_v2 --step NANO --scenario pp --filein /store/data/Run2024C/JetMET1/MINIAOD/MINIv6NANOv15-v1/2530000/f91e593e-2d71-4e88-91cb-116eb66cb80d.root --era Run3_2024 --data -n 10
 ```
 
+### 2024 AK15 friend production
+
+Run `python3 request_run_friend.py <sample> <prepid>` from `submit/`. Each job
+processes one MiniAOD. For MC, the job reads the entire original Mini's
+`EventAuxiliary`, even with `--events`. It keeps an AK15 row when its
+`(run, luminosityBlock, event)` occurs once in the source Mini and once across
+all its valid direct Nano children in the selected official dataset version.
+
+The Nano file must list the source Mini among its direct parents. For every
+other Mini parent, the job checks the DBS file lumi counts against the file
+event total. A disjoint, complete lumi list rules out that parent. For shared
+lumis or incomplete metadata, the job checks the event IDs in a valid parent.
+An unresolved parent, duplicate or absent match drops the affected MC row.
+A failed DBS request or a failed read of a required valid file fails the job.
+
+The ROOT object `NanoTuplesFriendCheck` records the official file UUIDs and
+half-open entry ranges in friend row order. For MC, `friend_events` plus
+`dropped_events` equals the number of customized rows in `events`.
+`dropped_by_reason` gives the counts and `Runs` retains the input normalization.
+Data jobs keep the full payload of unmatched events in `MissingEvents`.
+
 ### Model configuration (optional)
 
 To configure which models are run and which outputs are saved in NanoAOD, edit `python/nanoTuples_cff.py`:

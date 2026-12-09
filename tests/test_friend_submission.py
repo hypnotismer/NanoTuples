@@ -90,6 +90,12 @@ class OfficialNanoTests(unittest.TestCase):
         self.assertEqual(self.resolve(dbs)[0], latest["dataset"])
         self.assertIn(("datasetchildren", {"dataset": aod}), dbs.queries)
 
+    def test_mc_rejects_a_shared_aod_without_direct_mini_production(self):
+        dbs = FakeDBS(MC_MINI, [nano(1)], aod="/TT/Summer24/AODSIM")
+        with self.assertRaisesRegex(RuntimeError, "no associated official standard Nano"):
+            self.resolve(dbs)
+        self.assertNotIn(("datasetchildren", {"dataset": dbs.aod}), dbs.queries)
+
     def test_incompatible_latest_falls_back_with_warning(self):
         old, latest = nano(1), nano(2)
         dbs = FakeDBS(MC_MINI, [old, latest], related=[old["dataset"]])
@@ -278,6 +284,29 @@ class SubmissionTests(unittest.TestCase):
                         self.assertNotIn("NANO_OFFICIAL_DATASETS", text)
                         self.assertEqual(dbs.queries, [])
                 self.assertTrue(all(p.suffix == ".jdl" for p in (submit / "jdl").iterdir()))
+
+    def test_combined_mc_sample_assigns_the_exact_dataset_to_each_job(self):
+        old_mini = MC_MINI.replace("v2-v2/", "v2-v1/")
+        targets = {old_mini: nano(7)["dataset"], MC_MINI: nano(9)["dataset"]}
+        records = [PartialInputTests.record(
+            f"/store/mc/RunIII2024Summer24MiniAODv6/TT/MINIAODSIM/150X_mcRun3_2024_realistic_v2-v{v}/01/{v}.root", 10
+        ) for v in (2, 1)]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            sample = base / "samples/TT/Test"
+            sample.mkdir(parents=True)
+            (sample / "dataset").write_text(old_mini + "\n" + MC_MINI)
+            (sample / "filelist").write_text(json.dumps(records))
+            with patch.object(submission, "SUBMIT", base / "submit"), patch.object(submission, "SAMPLES", base / "samples"), \
+                    patch.object(submission, "generate_x509up", return_value=base / "proxy"), \
+                    patch.object(friend, "official_nano_dataset", side_effect=lambda d, *args: targets[d]), \
+                    patch.object(sys, "argv", [friend.__file__, "TT", "Test"]), contextlib.redirect_stdout(io.StringIO()):
+                friend.main()
+            lines = (base / "submit/jdl/TT_Test_friend.jdl").read_text().splitlines()
+            self.assertIn('environment = "NANO_OFFICIAL_DATASETS=$(NANO_OFFICIAL_DATASETS)"', lines)
+            self.assertIn("Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX, NANO_OFFICIAL_DATASETS from (", lines)
+            jobs = [row for row in lines if row.startswith("10, ")]
+            self.assertEqual([row.rsplit(", ", 1)[1] for row in jobs], [targets[MC_MINI], targets[old_mini]])
 
     def test_full_and_slim_do_not_accept_friend_specific_arguments(self):
         for entry in (submission, slim):

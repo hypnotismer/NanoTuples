@@ -8,12 +8,43 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import ROOT
 
 ROOT.PyConfig.IgnoreCommandLineOptions = True
 
 EVENT_KEYS = ("run", "luminosityBlock", "event")
 COLLECTIONS = ("AK15Puppi", "AK15PuppiSubJet", "GenJetAK15", "GenSubJetAK15")
+KEY_TYPE = np.dtype([("run", "<u4"), ("luminosityBlock", "<u4"), ("event", "<u8")])
+
+
+def keys(tree) -> np.ndarray:
+    names = list(EVENT_KEYS)
+    if ROOT.IsImplicitMTEnabled():
+        names.append("rdfentry_")
+    columns = ROOT.RDataFrame(tree).AsNumpy(names)
+    if len(columns["event"]) != tree.GetEntries():
+        raise RuntimeError("Incomplete Events identifier read")
+    order = np.argsort(columns["rdfentry_"]) if "rdfentry_" in columns else slice(None)
+    result = np.empty(len(columns["event"]), dtype=KEY_TYPE)
+    for name in EVENT_KEYS:
+        values = columns[name]
+        if (values.dtype.kind not in "ui" or np.any(values < 0) or
+                np.any(values > np.iinfo(KEY_TYPE.fields[name][0]).max)):
+            raise RuntimeError(f"Event identifier {name} must be an unsigned-range integer")
+        result[name] = values[order]
+    return result
+
+
+def official_record(path, uuid, events, entries):
+    """Half-open ranges in one official file, in friend row order."""
+    ranges = []
+    if len(entries):
+        starts = np.r_[0, 1 + np.flatnonzero(np.diff(entries) != 1)]
+        stops = np.r_[starts[1:], len(entries)]
+        ranges = [[int(entries[a]), int(entries[b - 1]) + 1] for a, b in zip(starts, stops)]
+    return {"uri": path, "uuid": uuid, "events": events,
+            "matched_events": len(entries), "ranges": ranges}
 
 
 def selected_branches(events) -> list[str]:
@@ -42,7 +73,7 @@ def selected_branches(events) -> list[str]:
     ]
 
 
-def open_nano(path: Path):
+def open_nano(path: Path | str):
     root_file = ROOT.TFile.Open(str(path), "READ")
     if not root_file or root_file.IsZombie():
         raise RuntimeError(f"Cannot open NanoAOD: {path}")

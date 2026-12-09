@@ -7,49 +7,12 @@ from collections import Counter
 import copy
 import json
 from pathlib import Path
-import re
-import ssl
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+import sys
 
 import request_run as submission
 
-
-class DBSReader:
-    """Read the current global DBS catalogue with the submission proxy."""
-
-    def __init__(self, proxy: Path):
-        self.context = ssl.create_default_context()
-        self.context.load_verify_locations(capath="/etc/grid-security/certificates")
-        self.context.load_cert_chain(str(proxy))
-
-    def get(self, api: str, **params) -> list[dict]:
-        url = "https://cmsweb.cern.ch:8443/dbs/prod/global/DBSReader/" + api + "?" + urlencode(params)
-        try:
-            with urlopen(Request(url, headers={"Accept": "application/json"}),
-                         context=self.context, timeout=60) as response:
-                result = json.load(response)
-        except (OSError, ValueError) as error:
-            raise RuntimeError(f"DBS query failed for {api} {params}: {error}") from error
-        if not isinstance(result, list):
-            raise RuntimeError(f"Unexpected DBS response for {api} {params}")
-        return result
-
-
-def standard_nano_version(dataset: str):
-    """Identify a standard NanoAODv15 series and numeric processing version."""
-    parts = dataset.strip("/").split("/")
-    if len(parts) != 3:
-        return None
-    processing, tier = parts[1:]
-    if tier == "NANOAODSIM":
-        match = re.fullmatch(r"(.+NanoAODv15-[0-9]+X_[^-]+)-v([0-9]+)", processing)
-    elif tier == "NANOAOD":
-        match = re.fullmatch(r"(Run[0-9]{4}[A-Z]-MINIv[0-9]+NANOv15)-v([0-9]+)", processing)
-    else:
-        return None
-    return (match[1], int(match[2])) if match else None
-
+sys.path.insert(0, str(submission.PACKAGE / "python"))
+from friend_dbs import DBSReader, dataset_from_lfn, standard_nano_version
 
 
 def official_nano_dataset(dataset: str, proxy: Path, selected: str | None = None) -> str:
@@ -64,10 +27,11 @@ def official_nano_dataset(dataset: str, proxy: Path, selected: str | None = None
     if len(mini) != 1 or mini[0].get("dataset_access_type") != "VALID":
         raise RuntimeError(f"MiniAOD dataset is not VALID in DBS: {dataset}")
     related = {r["child_dataset"] for r in dbs.get("datasetchildren", dataset=dataset)}
-    for parent in dbs.get("datasetparents", dataset=dataset):
-        name = parent["parent_dataset"]
-        if name.endswith(("/AOD", "/AODSIM")):
-            related.update(r["child_dataset"] for r in dbs.get("datasetchildren", dataset=name))
+    if tier == "MINIAOD":
+        for parent in dbs.get("datasetparents", dataset=dataset):
+            name = parent["parent_dataset"]
+            if name.endswith(("/AOD", "/AODSIM")):
+                related.update(r["child_dataset"] for r in dbs.get("datasetchildren", dataset=name))
     families = set()
     for name in related:
         info = standard_nano_version(name)
@@ -203,7 +167,8 @@ def main() -> None:
     if len({d.rsplit("/", 1)[1] for d in datasets}) != 1:
         raise ValueError("One friend production cannot mix data and MC datasets")
     proxy = submission.generate_x509up()
-    official = sorted({official_nano_dataset(d, proxy, args.official_dataset) for d in datasets})
+    by_mini = {d: official_nano_dataset(d, proxy, args.official_dataset) for d in datasets}
+    official = sorted(set(by_mini.values()))
     input_args = copy.copy(args)
     if args.one_in:
         input_args.max_files = None
@@ -219,12 +184,16 @@ def main() -> None:
     jdl_dir = args.jdl_dir or Path("jdl" + tag.replace("-", "_"))
     if not jdl_dir.is_absolute():
         jdl_dir = submission.SUBMIT / jdl_dir
+    # A combined MC sample can select a different exact Nano revision per source.
+    target = ",".join(submission.safe_field(d) for d in official)
+    if mode == "mc" and len(official) > 1:
+        target = [by_mini[dataset_from_lfn(submission.input_uri(r["file"][0]["name"]))] for r in records]
     submission.write_jdl(args, records, proxy, mode,
                          executable=submission.SUBMIT / f"run-{mode}-2024-friend.sh",
                          product="CustomizedNanoAOD-friend" + tag, suffix="_friend",
                          log_subdir="friend" + tag, jdl_dir=jdl_dir,
                          extra_arguments={"LUMIS": ranges} if ranges else None,
-                         environment={"NANO_OFFICIAL_DATASETS": ",".join(submission.safe_field(d) for d in official)},
+                         environment={"NANO_OFFICIAL_DATASETS": target},
                          label="friend" + tag)
 
 

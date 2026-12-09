@@ -190,11 +190,18 @@ def input_records(args, directory: Path, proxy: Path) -> list[dict]:
 
 def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: Path,
               product="CustomizedNanoAOD", suffix="", log_subdir=None,
-              environment: dict[str, str] | None = None, label="full",
+              environment: dict[str, str | list[str]] | None = None, label="full",
               jdl_dir: Path | None = None,
               extra_arguments: dict[str, list[str]] | None = None) -> Path:
     extra_arguments = extra_arguments or {}
-    for name, values in extra_arguments.items():
+    environment = environment or {}
+    queue_fields = extra_arguments.copy()
+    for name, value in environment.items():
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or name in queue_fields:
+            raise ValueError(f"Invalid Condor environment name: {name!r}")
+        if isinstance(value, list):
+            queue_fields[name] = value
+    for name, values in queue_fields.items():
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) or len(values) != len(records):
             raise ValueError(f"Invalid additional queue column: {name}")
     output_dir = "/".join((OUTPUT_ROOT, product, "V0", "2024", "Data" if mode == "data" else "MC", args.datasetname, args.prepid))
@@ -212,7 +219,7 @@ def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: 
             nevents = min(args.events, nevents) if nevents > 0 else args.events
         output = safe_field(output_dir + "/" + basename.replace("MiniAODv6", "CustomizedNanoAODv15"))
         logprefix = logdir / ("overwritten" if args.nolog else Path(basename).stem)
-        extras = "".join(", " + safe_field(values[index]) for values in extra_arguments.values())
+        extras = "".join(", " + safe_field(values[index]) for values in queue_fields.values())
         rows.append(f"{nevents}, {name}, {output}, {logprefix}{extras}")
 
     jdl_dir = jdl_dir or SUBMIT / "jdl"
@@ -249,7 +256,7 @@ def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: 
         f"transfer_input_files = {SUBMIT / 'run_nano.sh'}",
         'transfer_output_files = ""',
         "Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX" +
-        "".join(", " + name for name in extra_arguments) + " from (",
+        "".join(", " + name for name in queue_fields) + " from (",
         *rows,
         ")",
         "",
@@ -257,7 +264,10 @@ def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: 
     if environment:
         tokens = []
         for key, value in environment.items():
-            if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key) or not re.fullmatch(r"[A-Za-z0-9_./:+,\-]+", value):
+            if isinstance(value, list):
+                tokens.append(f"{key}=$({key})")
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_./:+,\-]+", value):
                 raise ValueError(f"Unsupported Condor environment value: {key}={value}")
             tokens.append(f"{key}={value}")
         lines.insert(lines.index("request_cpus = 8"), f'environment = "{" ".join(tokens)}"')
