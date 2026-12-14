@@ -111,8 +111,8 @@ The job queries current DBS file relations for the fixed Nano dataset. With
 complete relations it verifies each direct parent. If any Nano lacks file
 parents, the job uses all Mini datasets registered as that Nano dataset's
 parents. It queries live file inventories and unfiltered, full-block DBS lumi
-lists. Nano lumi lists may omit event counts; available counts must agree with
-the file total. Other Mini files require complete lumi counts agreeing with
+lists. Nano lumi event counts may be absent or all-zero placeholders; other
+provided counts must agree with the file total. Other Mini files require complete lumi counts agreeing with
 their event total before the job excludes them by disjoint lumis.
 It then reads the event IDs of the remaining Nano and other Mini candidates,
 including unsubmitted Mini files. Each input Mini still runs independently.

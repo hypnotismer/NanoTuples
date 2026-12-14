@@ -222,7 +222,7 @@ class MCFriendTests(unittest.TestCase):
         self.mini(A, [1, 2])
         self.nano(N1, [1], [A])
         self.nano(N2, [2], [])
-        self.db.lumis[N2] = [lumi(8, 8, 0)]  # Incomplete, must not exclude the file.
+        self.db.lumis[N2] = [lumi(8, 8, 2)]  # Inconsistent total, must not exclude the file.
         result = self.produce([1, 2])
         self.check_output(result, [1, 2])
         self.db.lumis[N2] = [lumi(8, 8, 1)]
@@ -234,12 +234,14 @@ class MCFriendTests(unittest.TestCase):
         self.mini(A, [1, 2])
         self.nano(N1, [1, 2], [A])
         self.nano(N2, [1], [], run=9, section=7)
-        self.db.lumis[N1] = [lumi(1, 2, None)]
-        self.db.lumis[N2] = [lumi(9, 7, None)]
         self.path(N2).unlink()
-        result = self.produce([1, 2])
-        self.assertEqual(len(result["official_files"]), 1)
-        self.check_output(result, [1, 2])
+        for count in (None, 0):
+            with self.subTest(event_count=count):
+                self.db.lumis[N1] = [lumi(1, 2, count)]
+                self.db.lumis[N2] = [lumi(9, 7, count)]
+                result = self.produce([1, 2])
+                self.assertEqual(len(result["official_files"]), 1)
+                self.check_output(result, [1, 2])
 
     def test_dataset_scope_invalid_overlapping_mini_is_unknown(self):
         self.mini(A, [1, 2])

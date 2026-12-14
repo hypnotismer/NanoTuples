@@ -33,10 +33,10 @@ def block_rows(dbs, api, files):
 
 
 def nano_lumis(rows, events):
-    """Use the full DBS lumi enumeration, checking event totals when provided."""
+    """Use full DBS Nano lumis; absent/all-zero event counts are placeholders."""
     if not rows:
         return None
-    if any(row.get("event_count") is not None for row in rows):
+    if any(row.get("event_count") not in (None, 0) for row in rows):
         return complete_lumis(rows, events)
     pairs = set()
     for row in rows:
