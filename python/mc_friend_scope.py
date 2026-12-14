@@ -1,4 +1,4 @@
-"""Build an MC matching scope from live DBS metadata inside one Mini job."""
+"""Shared DBS queries for MC submission and jobs without a usable plan."""
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,10 +12,11 @@ else:
 
 
 def catalogue_rows(dbs, api, files):
-    """Use exact LFN batches for file parents when that takes fewer requests."""
+    """Use exact LFN batches for file relations when that takes fewer requests."""
     blocks = sorted({row['block_name'] for row in files.values()})
     batch_size = 16  # Bound URL length as in friend_dbs.file_rows.
-    by_name = api == 'fileparents' and len(blocks) > (len(files) + batch_size - 1) // batch_size
+    batches = (len(files) + batch_size - 1) // batch_size
+    by_name = api in ('fileparents', 'filechildren') and len(blocks) > batches
     if by_name:
         names = sorted(files)
         selectors = [names[i:i + batch_size] for i in range(0, len(names), batch_size)]
@@ -75,14 +76,7 @@ def lumi_candidates(files, lumis, pairs):
     return selected
 
 
-def matching_scope(dbs, mini, selected, values):
-    related = {r['child_dataset'] for r in dbs.get('datasetchildren', dataset=dataset_from_lfn(mini))}
-    targets = related.intersection(selected)
-    if len(targets) > 1:
-        raise ValueError('Select one exact directly associated MC Nano dataset/version')
-    if not targets:
-        return [], {}, {}
-    target = targets.pop()
+def nano_catalogue(dbs, target):
     if not target.endswith('/NANOAODSIM') or not standard_nano_version(target):
         raise ValueError(f'Expected an exact standard MC NanoAODv15 dataset: {target}')
     nano_files = {r['logical_file_name']: r for r in
@@ -93,6 +87,31 @@ def matching_scope(dbs, mini, selected, values):
     parents = {name: {r['parent_logical_file_name'] for r in rows}
                for name, rows in parent_rows.items()}
     missing = {name: nano_files[name] for name, names in parents.items() if not names}
+    return nano_files, parents, missing
+
+
+def missing_lumis(dbs, missing, total):
+    query = catalogue_rows if len(missing) == total else file_rows
+    return query(dbs, 'filelumis', missing)
+
+
+def scope_report(total, missing, direct, fallback):
+    scope = 'direct_file_parents'
+    if fallback or (missing and missing == total):
+        scope = 'mixed' if direct else 'dataset_parent_lumis'
+    return {'matching_scope': scope, 'catalogue_nano_files': total,
+            'nano_files_without_parents': missing, 'fallback_nano_candidates': len(fallback)}
+
+
+def matching_scope(dbs, mini, selected, values):
+    related = {r['child_dataset'] for r in dbs.get('datasetchildren', dataset=dataset_from_lfn(mini))}
+    targets = related.intersection(selected)
+    if len(targets) > 1:
+        raise ValueError('Select one exact directly associated MC Nano dataset/version')
+    if not targets:
+        return [], {}, {}
+    target = targets.pop()
+    nano_files, parents, missing = nano_catalogue(dbs, target)
     direct = []
     if len(missing) < len(nano_files):
         children = relatives(dbs, 'filechildren', mini, 'child_logical_file_name')
@@ -104,14 +123,9 @@ def matching_scope(dbs, mini, selected, values):
     fallback = []
     if missing:
         pairs = {(int(v['run']) << 32) | int(v['luminosityBlock']) for v in values}
-        query = catalogue_rows if len(missing) == len(nano_files) else file_rows
-        fallback = lumi_candidates(missing, query(dbs, 'filelumis', missing), pairs)
+        fallback = lumi_candidates(missing, missing_lumis(dbs, missing, len(nano_files)), pairs)
 
-    scope = 'direct_file_parents'
-    if fallback or (missing and len(missing) == len(nano_files)):
-        scope = 'mixed' if direct else 'dataset_parent_lumis'
-    report = {'matching_scope': scope, 'catalogue_nano_files': len(nano_files),
-              'nano_files_without_parents': len(missing), 'fallback_nano_candidates': len(fallback)}
+    report = scope_report(len(nano_files), len(missing), direct, fallback)
     return direct + fallback, parents, report
 
 

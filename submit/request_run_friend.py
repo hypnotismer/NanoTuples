@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import copy
 import json
 from pathlib import Path
@@ -12,7 +12,8 @@ import sys
 import request_run as submission
 
 sys.path.insert(0, str(submission.PACKAGE / "python"))
-from friend_dbs import DBSReader, dataset_from_lfn, standard_nano_version
+from friend_dbs import DBSReader, dataset_from_lfn, lfn, standard_nano_version
+from mc_friend_plan import build_plans
 
 
 def official_nano_dataset(dataset: str, proxy: Path, selected: str | None = None) -> str:
@@ -149,6 +150,22 @@ def partial_inputs(records: list[dict], datasets: list[str], proxy: Path,
     return selected, ranges
 
 
+def mc_environment(records, by_mini, proxy):
+    names = [lfn(submission.input_uri(r["file"][0]["name"])) for r in records]
+    groups = defaultdict(list)
+    for name in names:
+        groups[by_mini[dataset_from_lfn(name)]].append(name)
+    dbs = DBSReader(proxy)
+    plans = {}
+    for target, selected in groups.items():
+        print(f"Preparing DBS metadata for {len(selected)} Mini files against {target}", flush=True)
+        plans.update(build_plans(dbs, target, selected))
+    tokens = [plans[name] for name in names]
+    print(f"MC friend jobs using submission metadata: {len(names) - tokens.count('live')}/{len(names)}",
+          flush=True)
+    return {"NANO_MC_PLAN": tokens}
+
+
 def main() -> None:
     parser = submission.make_parser(__doc__)
     parser.add_argument("--official-dataset", help="optional standard Nano series to search, newest version first")
@@ -188,12 +205,15 @@ def main() -> None:
     target = ",".join(submission.safe_field(d) for d in official)
     if mode == "mc" and len(official) > 1:
         target = [by_mini[dataset_from_lfn(submission.input_uri(r["file"][0]["name"]))] for r in records]
+    environment = {"NANO_OFFICIAL_DATASETS": target}
+    if mode == "mc":
+        environment.update(mc_environment(records, by_mini, proxy))
     submission.write_jdl(args, records, proxy, mode,
                          executable=submission.SUBMIT / f"run-{mode}-2024-friend.sh",
                          product="CustomizedNanoAOD-friend" + tag, suffix="_friend",
                          log_subdir="friend" + tag, jdl_dir=jdl_dir,
                          extra_arguments={"LUMIS": ranges} if ranges else None,
-                         environment={"NANO_OFFICIAL_DATASETS": target},
+                         environment=environment,
                          label="friend" + tag)
 
 

@@ -107,27 +107,34 @@ processes one MiniAOD. For MC, the job reads the entire original Mini's
 `(run, luminosityBlock, event)` occurs once in the source Mini and once across
 the candidate Nano files in the selected official dataset version.
 
-The job checks DBS file relations for each valid Nano in the selected version.
-For a Nano with registered file parents, the source Mini must be listed and
-every parent must be a MiniAODSIM file. Only those parents can contribute
-events to that Nano. Conflicting file relations cannot trigger a fallback.
+For MC, `request_run_friend.py` prepares the DBS file relationships and
+lumi comparisons once per official dataset when it writes the JDL. Each
+queue row carries a compressed `NANO_MC_PLAN` environment variable with the
+candidate Nano files and the Mini sources that may still need checking.
+The job arguments and ROOT format are unchanged. This uses live DBS metadata
+and requires no prior event scan, sidecar file or post-production step.
 
-Only Nano files without file parents use DBS lumi lists to narrow the search.
-The job reads their event IDs when lumis overlap or the lumi list is unusable.
-Nano lumi counts can be absent or all-zero placeholders. Other provided counts
-must agree with the file total. A key found in both a direct and a fallback
-candidate is ambiguous and is dropped.
+* A Nano with file parents must list the input Mini, and every parent must
+  be a MiniAODSIM file. Conflicting relations cannot trigger a fallback.
+* Only Nano files without file parents use the dataset parent and lumi
+  fallback. Their lumi counts may be absent or all-zero placeholders.
+  Other counts must agree with the file total. Unusable lists leave the Nano
+  in the candidate set. The worker narrows the candidates again for filtered
+  inputs and counts duplicate keys across both kinds of Nano.
+* A direct match considers its own co-parents. A fallback match considers
+  the entire registered Mini source pool, including unsubmitted and invalid
+  files even for `--one-in` and `--max-files`. Only disjoint lumi lists
+  with counts accounting for all Mini entries can exclude another source.
+  For overlapping or incomplete lists the worker checks the original event
+  IDs in other valid Minis as needed.
 
-Only a unique hit in a Nano without file parents triggers a DBS
-`datasetparents` query and a search of all possible source Mini files for that
-hit. Direct matches in the same job still use their own file parents.
-In either case, the job can exclude another Mini by disjoint lumis only when
-its lumi counts agree with its event total. Otherwise the job checks the
-original event IDs in that Mini if valid, including unsubmitted files.
-
-This fallback builds its scope inside the job from DBS and original ROOT files.
-A duplicate, absent match or unresolved source drops the affected MC row.
-A failed DBS request or a failed read of a required valid file fails the job.
+Workers check the dataset summaries, the source and selected Nano file
+identities, and the actual source run/lumi set. A mismatch triggers fresh
+DBS matching. Old MC JDLs, incomplete source lumi lists and unusually large
+plans also use live matching. Regenerate JDLs after catalogue corrections
+that leave the summaries and file identities unchanged. A failed DBS request
+or required valid file read fails the job. Duplicate, missing and unresolved
+matches drop the affected MC rows.
 
 The ROOT object `NanoTuplesFriendCheck` records the official file UUIDs and
 half-open entry ranges in friend row order. For MC, `friend_events` plus

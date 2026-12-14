@@ -1,6 +1,7 @@
 """Exercise the MC production entry point with physical EDM and Nano entries."""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import ROOT
 from test_partition_friend_nano import BASE_EVENT, write_full, write_tree
 import friend_dbs
 import mc_friend
+from mc_friend_plan import build_plans, planned_scope
 import partition_friend_nano as part
 
 
@@ -36,7 +38,12 @@ class Catalogue:
         names = params.get("logical_file_name")
         if api == "datasetchildren":
             return [{"child_dataset": target} for target in self.targets]
-        if api == "filechildren" and names == A:
+        if api in ("filesummaries", "blocksummaries"):
+            records = [r for r in self.records.values() if r["dataset"] == params["dataset"]
+                       and (api == "blocksummaries" or r["is_file_valid"])]
+            return [dict(num_file=len(records), num_event=sum(r["event_count"] for r in records),
+                         file_size=sum(r["file_size"] for r in records), num_lumi=len(records), max_ldate=1)]
+        if api == "filechildren" and (names == A or isinstance(names, list) or "block_name" in params):
             return [{"logical_file_name": A, "child_logical_file_name": path} for path in self.children]
         if api == "datasetparents":
             return [{"parent_dataset": name} for name in self.source_datasets]
@@ -307,6 +314,142 @@ class MCFriendTests(unittest.TestCase):
         result = self.produce([1, 2])
         self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 2)
         self.check_output(result, [])
+
+    def compare_plan(self, numbers):
+        old = self.produce(numbers)
+        plan = build_plans(self.db, TARGET, [A])[A]
+        self.assertTrue(plan.startswith("v1."))
+        self.db.queries.clear()
+        with patch.dict(os.environ, NANO_MC_PLAN=plan):
+            new = self.produce(numbers)
+        # produce() rewrites the local customized input with a fresh UUID.
+        self.assertEqual(new, {**old, "source_uuid": new["source_uuid"]})
+        self.assertFalse(any(api in ("fileparents", "filechildren", "datasetparents", "datasetchildren")
+                             for api, _ in self.db.queries))
+        return new
+
+    def test_plan_omits_disjoint_unsubmitted_minis_in_both_modes(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [1], section=3, valid=0)
+        self.path(B).unlink()
+        for parents in ([A, B], []):
+            self.nano(N1, [2, 1], parents)
+            result = self.compare_plan([1, 2])
+            self.assertEqual(result["other_parent_files"], 1)
+            self.assertFalse(any(a == "filelumis" for a, p in self.db.queries))
+            self.check_output(result, [2, 1])
+
+    def test_plan_mixed_overlaps_and_ambiguous_hits(self):
+        self.mini(A, [1, 2, 3, 4, 5, 6, 6])
+        self.mini(B, [1, 3])
+        self.mini(C, [2])
+        self.nano(N1, [1, 2, 5, 6], [A, C])
+        self.nano(N2, [3, 4, 5], [])
+        self.db.children.remove(N2)
+        self.db.lumis[B] = []  # Unsubmitted and incomplete, must still read B.
+        result = self.compare_plan([1, 2, 3, 4, 5, 6])
+        self.assertEqual(result["other_parent_events_trees_read"], 2)
+        self.assertEqual(result["dropped_by_reason"]["multiple_nano_entries"], 1)
+        self.check_output(result, [1, 4])
+
+    def test_plan_invalid_parent_and_missing_nano_lumis(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [2], valid=0)
+        self.nano(N1, [1], [A])
+        self.nano(N2, [2], [])
+        self.db.lumis[N2] = []
+        self.check_output(self.compare_plan([1, 2]), [1])
+        self.db.source_datasets.clear()
+        self.check_output(self.compare_plan([1, 2]), [1])
+
+    def test_incomplete_source_or_changed_inventory_uses_live_checks(self):
+        self.mini(A, [1])
+        self.nano(N1, [1], [A])
+        plan = build_plans(self.db, TARGET, [A])[A]
+        self.nano(N2, [1], [])
+        self.db.queries.clear()
+        with patch.dict(os.environ, NANO_MC_PLAN=plan):
+            self.check_output(self.produce([1]), [])
+        self.assertTrue(any(a == "fileparents" for a, p in self.db.queries))
+        self.db.lumis[A] = []
+        self.assertEqual(build_plans(self.db, TARGET, [A])[A], "live")
+
+    def test_mismatched_source_lumis_or_changed_nano_identity_rechecks_live(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1, 2], [])
+        for changed in ("lumis", "identity"):
+            with self.subTest(changed=changed):
+                self.db.lumis[A] = [lumi(1, 9 if changed == "lumis" else 2, 2)]
+                plan = build_plans(self.db, TARGET, [A])[A]
+                if changed == "identity":
+                    self.db.records[N1]["adler32"] = "updated"
+                self.db.queries.clear()
+                with patch.dict(os.environ, NANO_MC_PLAN=plan):
+                    self.check_output(self.produce([1, 2]), [1, 2])
+                self.assertTrue(any(a == "fileparents" for a, p in self.db.queries))
+
+    def test_filtered_plan_rechecks_wanted_lumis_and_preserves_duplicate_detection(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1, 2], [A])
+        self.nano(N2, [2], [])
+        self.db.lumis[A] = [lumi(1, 2, 1), lumi(1, 3, 1)]
+        plan = build_plans(self.db, TARGET, [A])[A]
+        first, second = (1 << 32) | 2, (1 << 32) | 3
+        for wanted, expected in [({second}, [N1]), ({first}, [N1, N2])]:
+            candidates, _, _, _ = planned_scope(plan, self.db, self.db.records[A], [TARGET],
+                                                 {first, second}, wanted)
+            self.assertEqual([r["logical_file_name"] for r in candidates], expected)
+        self.db.lumis[A] = [lumi(1, 2, 2)]
+        result = self.compare_plan([1, 2])
+        self.assertEqual(result["dropped_by_reason"]["multiple_nano_entries"], 1)
+        self.check_output(result, [1])
+
+    def test_plan_retains_unlisted_historical_parent(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1], [A, B])  # B has no current DBS file row.
+        self.nano(N2, [2], [])
+        self.check_output(self.compare_plan([1, 2]), [])
+
+    def test_source_block_summary_catches_omitted_invalid_mini(self):
+        self.mini(A, [1])
+        self.mini(B, [1], valid=0)
+        self.nano(N1, [1], [])
+        lookup = self.db.get
+
+        def only_valid(api, **params):
+            rows = lookup(api, **params)
+            if api == "files" and params.get("dataset") == friend_dbs.dataset_from_lfn(A):
+                return [row for row in rows if row["is_file_valid"]]
+            return rows
+
+        with patch.object(self.db, "get", side_effect=only_valid):
+            with self.assertRaisesRegex(RuntimeError, "Incomplete or changed"):
+                build_plans(self.db, TARGET, [A])
+
+    def test_plan_rejects_partial_inventory_and_propagates_dbs_errors(self):
+        self.mini(A, [1])
+        self.nano(N1, [1], [A])
+        plan = build_plans(self.db, TARGET, [A])[A]
+        lookup = self.db.get
+
+        def incomplete(api, **kwargs):
+            if api == "files" and "dataset" in kwargs:
+                return []
+            return lookup(api, **kwargs)
+
+        with patch.object(self.db, "get", side_effect=incomplete):
+            with self.assertRaisesRegex(RuntimeError, "Incomplete or changed"):
+                build_plans(self.db, TARGET, [A])
+
+        def failed(api, **kwargs):
+            if api == "filesummaries":
+                raise RuntimeError("DBS unavailable")
+            return lookup(api, **kwargs)
+
+        with patch.dict(os.environ, NANO_MC_PLAN=plan), patch.object(self.db, "get", side_effect=failed):
+            with self.assertRaisesRegex(RuntimeError, "DBS unavailable"):
+                self.produce([1])
+            self.assertFalse(self.output.exists())
 
     def test_empty_valid_nano_or_only_invalid_child(self):
         self.mini(A, [1, 2])

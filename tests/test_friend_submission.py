@@ -266,6 +266,7 @@ class SubmissionTests(unittest.TestCase):
                     with patch.object(submission, "SUBMIT", submit), patch.object(submission, "SAMPLES", samples), \
                             patch.object(submission, "generate_x509up", return_value=base / "proxy"), \
                             patch.object(friend, "DBSReader", return_value=dbs), \
+                            patch.object(friend, "mc_environment", return_value={"NANO_MC_PLAN": ["v1.test"]}) as plans, \
                             patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
                         entry.main()
                     suffix = "" if kind == "full" else "_" + kind
@@ -280,6 +281,12 @@ class SubmissionTests(unittest.TestCase):
                     if kind == "friend":
                         self.assertIn(f'NANO_OFFICIAL_DATASETS={latest["dataset"]}', text)
                         self.assertIn("/friend/one", text)
+                        if mode == "mc":
+                            self.assertIn("NANO_MC_PLAN=$(NANO_MC_PLAN)", text)
+                            plans.assert_called_once()
+                        else:
+                            self.assertNotIn("NANO_MC_PLAN", text)
+                            plans.assert_not_called()
                     else:
                         self.assertNotIn("NANO_OFFICIAL_DATASETS", text)
                         self.assertEqual(dbs.queries, [])
@@ -300,13 +307,19 @@ class SubmissionTests(unittest.TestCase):
             with patch.object(submission, "SUBMIT", base / "submit"), patch.object(submission, "SAMPLES", base / "samples"), \
                     patch.object(submission, "generate_x509up", return_value=base / "proxy"), \
                     patch.object(friend, "official_nano_dataset", side_effect=lambda d, *args: targets[d]), \
+                    patch.object(friend, "DBSReader"), \
+                    patch.object(friend, "build_plans", side_effect=lambda db, ds, names:
+                                 {n: "v1." + ds.split("/")[-2][-1] for n in names}) as plans, \
                     patch.object(sys, "argv", [friend.__file__, "TT", "Test"]), contextlib.redirect_stdout(io.StringIO()):
                 friend.main()
             lines = (base / "submit/jdl/TT_Test_friend.jdl").read_text().splitlines()
-            self.assertIn('environment = "NANO_OFFICIAL_DATASETS=$(NANO_OFFICIAL_DATASETS)"', lines)
-            self.assertIn("Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX, NANO_OFFICIAL_DATASETS from (", lines)
+            self.assertEqual(plans.call_count, 2)
+            self.assertIn('environment = "NANO_OFFICIAL_DATASETS=$(NANO_OFFICIAL_DATASETS) '
+                          'NANO_MC_PLAN=$(NANO_MC_PLAN)"', lines)
+            self.assertIn("Queue NEVENT, FILEIN, FILEOUT, LOGPREFIX, NANO_OFFICIAL_DATASETS, NANO_MC_PLAN from (", lines)
             jobs = [row for row in lines if row.startswith("10, ")]
-            self.assertEqual([row.rsplit(", ", 1)[1] for row in jobs], [targets[MC_MINI], targets[old_mini]])
+            self.assertEqual([row.rsplit(", ", 2)[1:] for row in jobs],
+                             [[targets[MC_MINI], "v1.9"], [targets[old_mini], "v1.7"]])
 
     def test_full_and_slim_do_not_accept_friend_specific_arguments(self):
         for entry in (submission, slim):

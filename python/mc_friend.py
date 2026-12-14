@@ -51,16 +51,22 @@ def read_file_keys(path, info, *, mini):
 
 
 def reject_other_parents(dbs, mini, candidates, file_index, values, keep, dropped, redirector,
-                         parents_by_nano):
+                         parents_by_nano, plan=None):
     """Exclude other possible Mini sources for uniquely matched Nano entries."""
     by_parent = defaultdict(list)
     source_pool = None
+    used_pool = False
     for idx, candidate in enumerate(candidates):
         rows = np.flatnonzero(keep & (file_index == idx))
         if not len(rows):
             continue
         parents = parents_by_nano[candidate["logical_file_name"]]
-        if not parents:
+        if not parents and plan is not None:
+            # Only the possible co-parents survived submission-time lumi checks.
+            if plan["pool"]:
+                parents = {mini, *plan["checks"]}
+                used_pool = True
+        elif not parents:
             if source_pool is None:
                 source_pool = fallback_sources(dbs, mini, candidate["dataset"], parents_by_nano)
             parents = source_pool.keys()
@@ -71,6 +77,14 @@ def reject_other_parents(dbs, mini, candidates, file_index, values, keep, droppe
         for parent in parents - {mini}:
             by_parent[parent].append(rows)
 
+    # Preserve the pre-exclusion counts in NanoTuplesFriendCheck.
+    if used_pool:
+        parent_count, datasets = plan["pool"]
+    else:
+        parent_count = len(by_parent)
+        datasets = sorted({dataset_from_lfn(p) for p in by_parent} | {dataset_from_lfn(mini)})
+    if plan is not None:
+        by_parent = {p: by_parent[p] for p in plan["checks"] if p in by_parent}
     if not source_pool:
         details = file_details(dbs, by_parent)
         lumi_lists = file_rows(dbs, "filelumis", details)
@@ -101,8 +115,7 @@ def reject_other_parents(dbs, mini, candidates, file_index, values, keep, droppe
         else:
             dropped["unverified_parents"] += len(rows)
         keep[rows] = False
-    datasets = {dataset_from_lfn(p) for p in by_parent} | {dataset_from_lfn(mini)}
-    return len(by_parent), opened, sorted(datasets)
+    return parent_count, opened, datasets
 
 
 def select_mc(values, miniaod, datasets, redirector, expected_events):
@@ -127,8 +140,26 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
                       source_duplicate=int(np.sum(source_count > 1)),
                       customized_duplicate=int(np.sum((source_count == 1) & custom_duplicate)))
 
-    candidates, parent_map, scope_report = (matching_scope(dbs, mini, datasets, wanted)
-                                            if len(wanted) else ([], {}, {}))
+    token = os.environ.get("NANO_MC_PLAN")
+    prepared = None
+    if len(wanted) and token and token != "live":
+        if __package__:
+            from .mc_friend_plan import planned_scope
+        else:
+            from mc_friend_plan import planned_scope
+
+        def pairs(rows):
+            return set(((rows["run"].astype(np.uint64) << 32) | rows["luminosityBlock"]).tolist())
+
+        prepared = planned_scope(token, dbs, source, datasets, pairs(raw), pairs(wanted))
+        if prepared is None:
+            print("MC friend metadata changed, repeating live DBS checks", flush=True)
+    if prepared is None:
+        plan = None
+        candidates, parent_map, scope_report = (matching_scope(dbs, mini, datasets, wanted)
+                                               if len(wanted) else ([], {}, {}))
+    else:
+        candidates, parent_map, scope_report, plan = prepared
     hits = np.zeros(len(wanted), dtype=np.int64)
     file_index = np.full(len(wanted), -1, dtype=np.int64)
     entry = np.full(len(wanted), -1, dtype=np.int64)
@@ -150,7 +181,7 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     dropped["no_nano_match"] = int(np.sum(hits == 0))
     dropped["multiple_nano_entries"] = int(np.sum(hits > 1))
     parents, opened, sources = reject_other_parents(
-        dbs, mini, candidates, file_index, wanted, keep, dropped, redirector, parent_map)
+        dbs, mini, candidates, file_index, wanted, keep, dropped, redirector, parent_map, plan)
 
     groups, official = [], []
     for idx, (path, uuid, events) in enumerate(files):
