@@ -28,6 +28,7 @@ class Catalogue:
         self.parents = {}
         self.lumis = {}
         self.targets = [TARGET]
+        self.source_datasets = [friend_dbs.dataset_from_lfn(A)]
         self.queries = []
 
     def get(self, api, **params):
@@ -38,10 +39,10 @@ class Catalogue:
         if api == "filechildren" and names == A:
             return [{"logical_file_name": A, "child_logical_file_name": path} for path in self.children]
         if api == "datasetparents":
-            return [{"parent_dataset": friend_dbs.dataset_from_lfn(A)}]
+            return [{"parent_dataset": name} for name in self.source_datasets]
         if api == "fileparents":
             selected = [name for name, row in self.records.items()
-                        if row["block_name"] == params["block_name"]] if "block_name" in params else [names]
+                        if row["block_name"] == params["block_name"]] if "block_name" in params else names
             return [{"logical_file_name": n, "parent_logical_file_name": parent}
                     for n in selected for parent in self.parents.get(n, [])]
         if api == "files" and "dataset" in params:
@@ -209,6 +210,61 @@ class MCFriendTests(unittest.TestCase):
         self.assertEqual(result["dropped_by_reason"]["key_in_other_parent"], 1)
         self.check_output(result, [1, 3])
 
+    def test_disjoint_orphan_only_queries_its_own_nano_lumis(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [1, 2])  # Not a parent of N1, even though it has identical keys.
+        self.nano(N1, [1, 2], [A])
+        self.nano(N2, [1], [], section=7)
+        self.db.records[N2]["block_name"] += "-other"
+        self.path(N2).unlink()
+        self.path(B).unlink()
+        self.db.lumis[N1] = [lumi(1, 7, 2)]  # Direct file parents take precedence.
+        result = self.produce([1, 2])
+        self.assertEqual(result["matching_scope"], "direct_file_parents")
+        self.assertEqual(result["fallback_nano_candidates"], 0)
+        self.assertEqual([p["logical_file_name"] for a, p in self.db.queries if a == "fileparents"],
+                         [[N1, N2]])
+        self.assertEqual(result["other_parent_files"], 0)
+        self.assertEqual([p["logical_file_name"] for a, p in self.db.queries if a == "filelumis"],
+                         [[N2]])
+        self.assertFalse(any(a == "datasetparents" or
+                             (a == "files" and p.get("dataset") == friend_dbs.dataset_from_lfn(A))
+                             for a, p in self.db.queries))
+        self.check_output(result, [1, 2])
+
+    def test_mixed_candidates_check_only_their_own_possible_sources(self):
+        self.mini(A, [1, 2, 3, 4])
+        self.mini(B, [1, 3])  # Can only contribute the duplicate 3 to N2.
+        self.mini(C, [2])     # A registered co-parent of N1.
+        self.nano(N1, [1, 2], [A, C])
+        self.nano(N2, [3, 4], [])
+        self.db.children.remove(N2)
+        result = self.produce([1, 2, 3, 4])
+        self.assertEqual(result["matching_scope"], "mixed")
+        self.assertEqual(result["fallback_nano_candidates"], 1)
+        self.assertEqual(result["dropped_by_reason"]["key_in_other_parent"], 2)
+        self.assertEqual(result["other_parent_events_trees_read"], 2)
+        self.assertEqual(sum(a == "datasetparents" for a, _ in self.db.queries), 1)
+        self.check_output(result, [1, 4])
+
+    def test_bad_dataset_lineage_only_drops_orphan_matches(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1], [A])
+        self.nano(N2, [2], [])
+        self.db.source_datasets.append("/TT/Test-v2/AODSIM")
+        result = self.produce([1, 2])
+        self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 1)
+        self.check_output(result, [1])
+
+    def test_conflicting_nonempty_parents_cannot_use_dataset_fallback(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [99])
+        self.nano(N1, [1], [B])  # filechildren(A) also lists N1, but N1 excludes A.
+        self.nano(N2, [2], [])
+        result = self.produce([1, 2])
+        self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 1)
+        self.check_output(result, [2])
+
     def test_partial_lineage_cannot_hide_a_second_nano_match(self):
         self.mini(A, [1, 2, 3])
         self.nano(N1, [1, 2, 3], [A])
@@ -216,6 +272,7 @@ class MCFriendTests(unittest.TestCase):
         self.db.children.remove(N2)
         result = self.produce([1, 2, 3])
         self.assertEqual(result["dropped_by_reason"]["multiple_nano_entries"], 1)
+        self.assertFalse(any(api == "datasetparents" for api, _ in self.db.queries))
         self.check_output(result, [1, 3])
 
     def test_incomplete_nano_lumis_require_reading_its_entries(self):

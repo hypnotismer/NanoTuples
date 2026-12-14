@@ -107,15 +107,23 @@ processes one MiniAOD. For MC, the job reads the entire original Mini's
 `(run, luminosityBlock, event)` occurs once in the source Mini and once across
 the candidate Nano files in the selected official dataset version.
 
-The job queries current DBS file relations for the fixed Nano dataset. With
-complete relations it verifies each direct parent. If any Nano lacks file
-parents, the job uses all Mini datasets registered as that Nano dataset's
-parents. It queries live file inventories and unfiltered, full-block DBS lumi
-lists. Nano lumi event counts may be absent or all-zero placeholders; other
-provided counts must agree with the file total. Other Mini files require complete lumi counts agreeing with
-their event total before the job excludes them by disjoint lumis.
-It then reads the event IDs of the remaining Nano and other Mini candidates,
-including unsubmitted Mini files. Each input Mini still runs independently.
+The job checks DBS file relations for each valid Nano in the selected version.
+For a Nano with registered file parents, the source Mini must be listed and
+every parent must be a MiniAODSIM file. Only those parents can contribute
+events to that Nano. Conflicting file relations cannot trigger a fallback.
+
+Only Nano files without file parents use DBS lumi lists to narrow the search.
+The job reads their event IDs when lumis overlap or the lumi list is unusable.
+Nano lumi counts can be absent or all-zero placeholders. Other provided counts
+must agree with the file total. A key found in both a direct and a fallback
+candidate is ambiguous and is dropped.
+
+Only a unique hit in a Nano without file parents triggers a DBS
+`datasetparents` query and a search of all possible source Mini files for that
+hit. Direct matches in the same job still use their own file parents.
+In either case, the job can exclude another Mini by disjoint lumis only when
+its lumi counts agree with its event total. Otherwise the job checks the
+original event IDs in that Mini if valid, including unsubmitted files.
 
 This fallback builds its scope inside the job from DBS and original ROOT files.
 A duplicate, absent match or unresolved source drops the affected MC row.
@@ -124,9 +132,12 @@ A failed DBS request or a failed read of a required valid file fails the job.
 The ROOT object `NanoTuplesFriendCheck` records the official file UUIDs and
 half-open entry ranges in friend row order. For MC, `friend_events` plus
 `dropped_events` equals the number of customized rows in `events`.
-`dropped_by_reason` gives the counts, `matching_scope` records the verification
-method and `Runs` retains the input normalization. In dataset mode,
-`other_parent_files` counts potential source Mini files before lumi exclusion.
+`dropped_by_reason` gives the counts and `Runs` retains the input normalization.
+`matching_scope` describes the Nano candidates read by the job
+(`direct_file_parents`, `dataset_parent_lumis` or `mixed`).
+`nano_files_without_parents` counts missing relations in the dataset and
+`fallback_nano_candidates` counts the files left after lumi filtering.
+`other_parent_files` counts other possible Mini sources before lumi exclusion.
 Data jobs keep the full payload of unmatched events in `MissingEvents`.
 
 ### Model configuration (optional)

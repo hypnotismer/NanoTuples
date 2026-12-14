@@ -13,12 +13,12 @@ if __package__:
     from .friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, file_details,
                              file_rows, lfn, uri)
     from .friend_nano import EVENT_KEYS, KEY_TYPE, official_record, open_nano
-    from .mc_friend_scope import block_rows, matching_scope
+    from .mc_friend_scope import catalogue_rows, fallback_sources, matching_scope
 else:
     from friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, file_details,
                              file_rows, lfn, uri)
     from friend_nano import EVENT_KEYS, KEY_TYPE, official_record, open_nano
-    from mc_friend_scope import block_rows, matching_scope
+    from mc_friend_scope import catalogue_rows, fallback_sources, matching_scope
 
 
 def read_file_keys(path, info, *, mini):
@@ -51,28 +51,32 @@ def read_file_keys(path, info, *, mini):
 
 
 def reject_other_parents(dbs, mini, candidates, file_index, values, keep, dropped, redirector,
-                         parents_by_nano, source_pool):
+                         parents_by_nano):
     """Exclude other possible Mini sources for uniquely matched Nano entries."""
     by_parent = defaultdict(list)
+    source_pool = None
     for idx, candidate in enumerate(candidates):
         rows = np.flatnonzero(keep & (file_index == idx))
         if not len(rows):
             continue
         parents = parents_by_nano[candidate["logical_file_name"]]
-        if ((source_pool is None and mini not in parents) or
-                any(not dataset_from_lfn(p).endswith("/MINIAODSIM") for p in parents)):
+        if not parents:
+            if source_pool is None:
+                source_pool = fallback_sources(dbs, mini, candidate["dataset"], parents_by_nano)
+            parents = source_pool.keys()
+        if mini not in parents or any(not dataset_from_lfn(p).endswith("/MINIAODSIM") for p in parents):
             keep[rows] = False
             dropped["unverified_parents"] += len(rows)
             continue
-        for parent in (source_pool.keys() if source_pool is not None else parents) - {mini}:
+        for parent in parents - {mini}:
             by_parent[parent].append(rows)
 
-    if source_pool is None:
+    if not source_pool:
         details = file_details(dbs, by_parent)
         lumi_lists = file_rows(dbs, "filelumis", details)
     else:
         details = {name: source_pool[name] for name in by_parent if source_pool[name] is not None}
-        lumi_lists = block_rows(dbs, "filelumis", details)
+        lumi_lists = catalogue_rows(dbs, "filelumis", details)
     row_lumis = (values["run"].astype(np.uint64) << 32) | values["luminosityBlock"]
     opened = 0
     for parent, groups in sorted(by_parent.items()):
@@ -97,7 +101,8 @@ def reject_other_parents(dbs, mini, candidates, file_index, values, keep, droppe
         else:
             dropped["unverified_parents"] += len(rows)
         keep[rows] = False
-    return len(by_parent), opened
+    datasets = {dataset_from_lfn(p) for p in by_parent} | {dataset_from_lfn(mini)}
+    return len(by_parent), opened, sorted(datasets)
 
 
 def select_mc(values, miniaod, datasets, redirector, expected_events):
@@ -122,8 +127,8 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
                       source_duplicate=int(np.sum(source_count > 1)),
                       customized_duplicate=int(np.sum((source_count == 1) & custom_duplicate)))
 
-    candidates, parent_map, source_pool, scope_report = (matching_scope(dbs, mini, datasets, wanted)
-                                                       if len(wanted) else ([], {}, None, {}))
+    candidates, parent_map, scope_report = (matching_scope(dbs, mini, datasets, wanted)
+                                            if len(wanted) else ([], {}, {}))
     hits = np.zeros(len(wanted), dtype=np.int64)
     file_index = np.full(len(wanted), -1, dtype=np.int64)
     entry = np.full(len(wanted), -1, dtype=np.int64)
@@ -144,8 +149,8 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     keep = hits == 1
     dropped["no_nano_match"] = int(np.sum(hits == 0))
     dropped["multiple_nano_entries"] = int(np.sum(hits > 1))
-    parents, opened = reject_other_parents(dbs, mini, candidates, file_index, wanted, keep, dropped,
-                                           redirector, parent_map, source_pool)
+    parents, opened, sources = reject_other_parents(
+        dbs, mini, candidates, file_index, wanted, keep, dropped, redirector, parent_map)
 
     groups, official = [], []
     for idx, (path, uuid, events) in enumerate(files):
@@ -157,7 +162,7 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     if len(matched) + sum(dropped.values()) != len(values):
         raise RuntimeError("Incomplete MC friend event accounting")
     return matched, official, {
-        "raw_mini_uuid": source_uuid, "raw_mini_events": len(raw),
+        "source_datasets": sources, "raw_mini_uuid": source_uuid, "raw_mini_events": len(raw),
         "other_parent_files": parents, "other_parent_events_trees_read": opened,
         "dropped_events": sum(dropped.values()), "dropped_by_reason": dict(dropped), **scope_report,
     }
