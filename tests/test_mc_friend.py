@@ -37,11 +37,21 @@ class Catalogue:
             return [{"child_dataset": target} for target in self.targets]
         if api == "filechildren" and names == A:
             return [{"logical_file_name": A, "child_logical_file_name": path} for path in self.children]
+        if api == "datasetparents":
+            return [{"parent_dataset": friend_dbs.dataset_from_lfn(A)}]
         if api == "fileparents":
-            return [{"logical_file_name": names, "parent_logical_file_name": p} for p in self.parents[names]]
+            selected = [name for name, row in self.records.items()
+                        if row["block_name"] == params["block_name"]] if "block_name" in params else [names]
+            return [{"logical_file_name": n, "parent_logical_file_name": parent}
+                    for n in selected for parent in self.parents.get(n, [])]
+        if api == "files" and "dataset" in params:
+            return [r for r in self.records.values() if r["dataset"] == params["dataset"]
+                    and (not params["validFileOnly"] or r["is_file_valid"])]
         if api == "files" and params["validFileOnly"] == 0:
             return [self.records[name] for name in names if name in self.records]
         if api == "filelumis" and params["validFileOnly"] == 0:
+            if "block_name" in params:
+                names = [n for n, r in self.records.items() if r["block_name"] == params["block_name"]]
             return [{"logical_file_name": n, **r} for n in names for r in self.lumis.get(n, [])]
         raise AssertionError((api, params))
 
@@ -77,7 +87,8 @@ class MCFriendTests(unittest.TestCase):
     def register(self, lfn, count, valid=1):
         self.db.records[lfn] = {"logical_file_name": lfn, "event_count": count,
                                 "is_file_valid": valid, "dataset": friend_dbs.dataset_from_lfn(lfn),
-                                "file_size": self.path(lfn).stat().st_size}
+                                "file_size": self.path(lfn).stat().st_size,
+                                "block_name": friend_dbs.dataset_from_lfn(lfn) + "#block"}
 
     def mini(self, name, numbers, *, run=1, section=2, valid=1):
         f = ROOT.TFile.Open(str(self.path(name)), "RECREATE")
@@ -92,9 +103,10 @@ class MCFriendTests(unittest.TestCase):
         self.register(name, len(numbers), valid)
         self.db.lumis[name] = [lumi(run, section, len(numbers))]
 
-    def nano(self, name, numbers, parents):
-        write_tree(self.path(name), numbers)
+    def nano(self, name, numbers, parents, *, run=1, section=2):
+        write_tree(self.path(name), numbers, run_number=run, lumi_number=section)
         self.register(name, len(numbers))
+        self.db.lumis[name] = [lumi(run, section, len(numbers))] if numbers else []
         self.db.children.append(name)
         self.db.parents[name] = parents
 
@@ -172,7 +184,7 @@ class MCFriendTests(unittest.TestCase):
         self.mini(A, [1, 2])
         self.nano(N1, [1], [A])
         self.nano(N2, [2], [])
-        for parents in ([], [B], [A, "/store/mc/a/b/AODSIM/v/0/x.root"], [A, B]):
+        for parents in ([B], [A, "/store/mc/a/b/AODSIM/v/0/x.root"], [A, B]):
             with self.subTest(parents=parents):
                 self.db.parents[N2] = parents
                 result = self.produce([1, 2])
@@ -182,6 +194,60 @@ class MCFriendTests(unittest.TestCase):
         result = self.produce([1, 2])
         self.check_output(result, [])
         self.assertEqual(result["official_files"], [])
+
+    def test_dataset_scope_recovers_missing_edges_and_excludes_unsubmitted_minis(self):
+        self.mini(A, [1, 2, 3])
+        self.mini(B, [2, 99])
+        self.mini(C, [1], run=3, section=2, valid=0)
+        self.path(C).unlink()
+        self.nano(N1, [1, 2, 3], [])
+        self.db.children.clear()  # Both directions of the file lineage are absent.
+        result = self.produce([1, 2, 3])
+        self.assertEqual(result["matching_scope"], "dataset_parent_lumis")
+        self.assertEqual(result["nano_files_without_parents"], 1)
+        self.assertEqual(result["other_parent_events_trees_read"], 1)
+        self.assertEqual(result["dropped_by_reason"]["key_in_other_parent"], 1)
+        self.check_output(result, [1, 3])
+
+    def test_partial_lineage_cannot_hide_a_second_nano_match(self):
+        self.mini(A, [1, 2, 3])
+        self.nano(N1, [1, 2, 3], [A])
+        self.nano(N2, [2], [])
+        self.db.children.remove(N2)
+        result = self.produce([1, 2, 3])
+        self.assertEqual(result["dropped_by_reason"]["multiple_nano_entries"], 1)
+        self.check_output(result, [1, 3])
+
+    def test_incomplete_nano_lumis_require_reading_its_entries(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1], [A])
+        self.nano(N2, [2], [])
+        self.db.lumis[N2] = [lumi(8, 8, 0)]  # Incomplete, must not exclude the file.
+        result = self.produce([1, 2])
+        self.check_output(result, [1, 2])
+        self.db.lumis[N2] = [lumi(8, 8, 1)]
+        self.path(N2).unlink()  # Complete disjoint metadata safely excludes the file.
+        result = self.produce([1, 2])
+        self.check_output(result, [1])
+
+    def test_nano_lumi_enumerations_can_omit_per_lumi_event_counts(self):
+        self.mini(A, [1, 2])
+        self.nano(N1, [1, 2], [A])
+        self.nano(N2, [1], [], run=9, section=7)
+        self.db.lumis[N1] = [lumi(1, 2, None)]
+        self.db.lumis[N2] = [lumi(9, 7, None)]
+        self.path(N2).unlink()
+        result = self.produce([1, 2])
+        self.assertEqual(len(result["official_files"]), 1)
+        self.check_output(result, [1, 2])
+
+    def test_dataset_scope_invalid_overlapping_mini_is_unknown(self):
+        self.mini(A, [1, 2])
+        self.mini(B, [2], valid=0)
+        self.nano(N1, [1, 2], [])
+        result = self.produce([1, 2])
+        self.assertEqual(result["dropped_by_reason"]["unverified_parents"], 2)
+        self.check_output(result, [])
 
     def test_empty_valid_nano_or_only_invalid_child(self):
         self.mini(A, [1, 2])

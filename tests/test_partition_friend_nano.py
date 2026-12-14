@@ -19,10 +19,10 @@ from friend_nano import COLLECTIONS
 BASE_EVENT = 2**53
 
 
-def write_tree(path, events, *, custom=False, mc=False, miniaod=None):
+def write_tree(path, events, *, custom=False, mc=False, miniaod=None, run_number=1, lumi_number=2):
     output = ROOT.TFile.Open(str(path), "RECREATE")
     tree = ROOT.TTree("Events", "Events")
-    run, lumi, event = array("I", [1]), array("I", [2]), array("Q", [0])
+    run, lumi, event = array("I", [run_number]), array("I", [lumi_number]), array("Q", [0])
     tree.Branch("run", run, "run/i")
     tree.Branch("luminosityBlock", lumi, "luminosityBlock/i")
     tree.Branch("event", event, "event/l")

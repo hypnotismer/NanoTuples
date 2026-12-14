@@ -97,24 +97,6 @@ def relatives(dbs, api, name, field):
     return {row[field] for row in rows}
 
 
-def direct_nanos(dbs, mini, selected):
-    for dataset in selected:
-        if not (re.fullmatch(r"/[\w-]+/[\w-]+/NANOAODSIM", dataset) and standard_nano_version(dataset)):
-            raise ValueError(f"Expected an exact standard MC NanoAODv15 dataset/version: {dataset}")
-    related = {r["child_dataset"] for r in dbs.get("datasetchildren", dataset=dataset_from_lfn(mini))}
-    targets = related.intersection(selected)
-    if len(targets) > 1:
-        raise ValueError(f"Select one directly produced Nano dataset/version for {mini}: {sorted(targets)}")
-    if not targets:
-        return []
-    children = relatives(dbs, "filechildren", mini, "child_logical_file_name")
-    names = sorted(n for n in children if dataset_from_lfn(n) in targets)
-    info = file_details(dbs, names)
-    if set(info) != set(names):
-        raise RuntimeError(f"Incomplete DBS file metadata for target Nano children of {mini}")
-    return [info[name] for name in names if info[name]["is_file_valid"]]
-
-
 def complete_lumis(rows, events):
     """A negative lumi lookup is evidence only after accounting for the whole file."""
     lumis = set()

@@ -10,13 +10,15 @@ import numpy as np
 import ROOT
 
 if __package__:
-    from .friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, direct_nanos, file_details,
-                             file_rows, lfn, relatives, uri)
+    from .friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, file_details,
+                             file_rows, lfn, uri)
     from .friend_nano import EVENT_KEYS, KEY_TYPE, official_record, open_nano
+    from .mc_friend_scope import block_rows, matching_scope
 else:
-    from friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, direct_nanos, file_details,
-                             file_rows, lfn, relatives, uri)
+    from friend_dbs import (DBSReader, complete_lumis, dataset_from_lfn, file_details,
+                             file_rows, lfn, uri)
     from friend_nano import EVENT_KEYS, KEY_TYPE, official_record, open_nano
+    from mc_friend_scope import block_rows, matching_scope
 
 
 def read_file_keys(path, info, *, mini):
@@ -48,23 +50,29 @@ def read_file_keys(path, info, *, mini):
         root.Close()
 
 
-def reject_other_parents(dbs, mini, candidates, file_index, values, keep, dropped, redirector):
-    """Check parents only for Nano entries with exactly one candidate hit."""
+def reject_other_parents(dbs, mini, candidates, file_index, values, keep, dropped, redirector,
+                         parents_by_nano, source_pool):
+    """Exclude other possible Mini sources for uniquely matched Nano entries."""
     by_parent = defaultdict(list)
     for idx, candidate in enumerate(candidates):
         rows = np.flatnonzero(keep & (file_index == idx))
         if not len(rows):
             continue
-        parents = relatives(dbs, "fileparents", candidate["logical_file_name"], "parent_logical_file_name")
-        if mini not in parents or any(not dataset_from_lfn(p).endswith("/MINIAODSIM") for p in parents):
+        parents = parents_by_nano[candidate["logical_file_name"]]
+        if ((source_pool is None and mini not in parents) or
+                any(not dataset_from_lfn(p).endswith("/MINIAODSIM") for p in parents)):
             keep[rows] = False
             dropped["unverified_parents"] += len(rows)
             continue
-        for parent in parents - {mini}:
+        for parent in (source_pool.keys() if source_pool is not None else parents) - {mini}:
             by_parent[parent].append(rows)
 
-    details = file_details(dbs, by_parent)
-    lumi_lists = file_rows(dbs, "filelumis", details)
+    if source_pool is None:
+        details = file_details(dbs, by_parent)
+        lumi_lists = file_rows(dbs, "filelumis", details)
+    else:
+        details = {name: source_pool[name] for name in by_parent if source_pool[name] is not None}
+        lumi_lists = block_rows(dbs, "filelumis", details)
     row_lumis = (values["run"].astype(np.uint64) << 32) | values["luminosityBlock"]
     opened = 0
     for parent, groups in sorted(by_parent.items()):
@@ -114,7 +122,8 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
                       source_duplicate=int(np.sum(source_count > 1)),
                       customized_duplicate=int(np.sum((source_count == 1) & custom_duplicate)))
 
-    candidates = direct_nanos(dbs, mini, datasets) if len(wanted) else []
+    candidates, parent_map, source_pool, scope_report = (matching_scope(dbs, mini, datasets, wanted)
+                                                       if len(wanted) else ([], {}, None, {}))
     hits = np.zeros(len(wanted), dtype=np.int64)
     file_index = np.full(len(wanted), -1, dtype=np.int64)
     entry = np.full(len(wanted), -1, dtype=np.int64)
@@ -135,7 +144,8 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     keep = hits == 1
     dropped["no_nano_match"] = int(np.sum(hits == 0))
     dropped["multiple_nano_entries"] = int(np.sum(hits > 1))
-    parents, opened = reject_other_parents(dbs, mini, candidates, file_index, wanted, keep, dropped, redirector)
+    parents, opened = reject_other_parents(dbs, mini, candidates, file_index, wanted, keep, dropped,
+                                           redirector, parent_map, source_pool)
 
     groups, official = [], []
     for idx, (path, uuid, events) in enumerate(files):
@@ -149,5 +159,5 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     return matched, official, {
         "raw_mini_uuid": source_uuid, "raw_mini_events": len(raw),
         "other_parent_files": parents, "other_parent_events_trees_read": opened,
-        "dropped_events": sum(dropped.values()), "dropped_by_reason": dict(dropped),
+        "dropped_events": sum(dropped.values()), "dropped_by_reason": dict(dropped), **scope_report,
     }

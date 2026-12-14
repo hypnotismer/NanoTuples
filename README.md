@@ -105,19 +105,28 @@ Run `python3 request_run_friend.py <sample> <prepid>` from `submit/`. Each job
 processes one MiniAOD. For MC, the job reads the entire original Mini's
 `EventAuxiliary`, even with `--events`. It keeps an AK15 row when its
 `(run, luminosityBlock, event)` occurs once in the source Mini and once across
-all its valid direct Nano children in the selected official dataset version.
+the candidate Nano files in the selected official dataset version.
 
-The Nano file must list the source Mini among its direct parents. For every
-other Mini parent, the job checks the DBS file lumi counts against the file
-event total. A disjoint, complete lumi list rules out that parent. For shared
-lumis or incomplete metadata, the job checks the event IDs in a valid parent.
-An unresolved parent, duplicate or absent match drops the affected MC row.
+The job queries current DBS file relations for the fixed Nano dataset. With
+complete relations it verifies each direct parent. If any Nano lacks file
+parents, the job uses all Mini datasets registered as that Nano dataset's
+parents. It queries live file inventories and unfiltered, full-block DBS lumi
+lists. Nano lumi lists may omit event counts; available counts must agree with
+the file total. Other Mini files require complete lumi counts agreeing with
+their event total before the job excludes them by disjoint lumis.
+It then reads the event IDs of the remaining Nano and other Mini candidates,
+including unsubmitted Mini files. Each input Mini still runs independently.
+
+This fallback builds its scope inside the job from DBS and original ROOT files.
+A duplicate, absent match or unresolved source drops the affected MC row.
 A failed DBS request or a failed read of a required valid file fails the job.
 
 The ROOT object `NanoTuplesFriendCheck` records the official file UUIDs and
 half-open entry ranges in friend row order. For MC, `friend_events` plus
 `dropped_events` equals the number of customized rows in `events`.
-`dropped_by_reason` gives the counts and `Runs` retains the input normalization.
+`dropped_by_reason` gives the counts, `matching_scope` records the verification
+method and `Runs` retains the input normalization. In dataset mode,
+`other_parent_files` counts potential source Mini files before lumi exclusion.
 Data jobs keep the full payload of unmatched events in `MissingEvents`.
 
 ### Model configuration (optional)
