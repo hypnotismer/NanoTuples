@@ -31,8 +31,8 @@ def read_file_keys(path, info, *, mini):
             raise RuntimeError("Cannot load the MC event identifier reader")
     root, tree = open_nano(path)
     try:
-        if (root.TestBit(ROOT.TFile.kRecovered) or tree.GetEntries() != info["event_count"]
-                or root.GetSize() != info["file_size"]):
+        if root.TestBit(ROOT.TFile.kRecovered) or (info is not None and (
+                tree.GetEntries() != info["event_count"] or root.GetSize() != info["file_size"])):
             raise RuntimeError(f"File size or Events count differs from DBS, or ROOT recovered {path}")
         for name in (("EventAuxiliary",) if mini else EVENT_KEYS):
             branch = tree.GetBranch(name)
@@ -118,7 +118,7 @@ def reject_other_parents(dbs, mini, candidates, file_index, values, keep, droppe
     return parent_count, opened, datasets
 
 
-def select_mc(values, miniaod, datasets, redirector, expected_events):
+def select_mc(values, miniaod, datasets, redirector, expected_events, *, with_entries=False):
     mini = lfn(miniaod)
     proxy = Path(os.environ.get("X509_USER_PROXY") or f"/tmp/x509up_u{os.getuid()}")
     dbs = DBSReader(proxy)
@@ -130,7 +130,11 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     # in the entire original Mini, regardless of its customized output length.
     if expected_events is not None and not len(values) <= expected_events <= len(raw):
         raise RuntimeError("Inconsistent customized, requested or original Mini event count")
-    raw.sort()
+    if with_entries:
+        physical = np.argsort(raw)
+        raw = raw[physical]
+    else:
+        raw.sort()
     source_count = raw.searchsorted(values, side="right") - raw.searchsorted(values, side="left")
     _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
     custom_duplicate = counts[inverse] > 1
@@ -192,8 +196,11 @@ def select_mc(values, miniaod, datasets, redirector, expected_events):
     matched = np.concatenate(groups) if groups else np.empty(0, dtype=np.int64)
     if len(matched) + sum(dropped.values()) != len(values):
         raise RuntimeError("Incomplete MC friend event accounting")
-    return matched, official, {
+    report = {
         "source_datasets": sources, "raw_mini_uuid": source_uuid, "raw_mini_events": len(raw),
         "other_parent_files": parents, "other_parent_events_trees_read": opened,
         "dropped_events": sum(dropped.values()), "dropped_by_reason": dict(dropped), **scope_report,
     }
+    if with_entries:
+        return matched, official, report, physical[raw.searchsorted(values[matched])]
+    return matched, official, report

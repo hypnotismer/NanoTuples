@@ -147,6 +147,73 @@ half-open entry ranges in friend row order. For MC, `friend_events` plus
 `other_parent_files` counts other possible Mini sources before lumi exclusion.
 Data jobs keep the full payload of unmatched events in `MissingEvents`.
 
+### Optional AK15 constituent index and retagging
+
+To enable later inference on the same AK15 jets, run these commands from `submit/`.
+
+```bash
+python3 request_run_friend.py EGamma0 Run2024C-MINIv6NANOv15-v1 --save-ak15-index
+condor_submit jdl/EGamma0_Run2024C-MINIv6NANOv15-v1_friend_index.jdl
+```
+
+The option writes one ROOT file per input Mini under
+`CustomizedNanoAOD-friend-index/V0/2024/{Data,MC}/<sample>/<prepid>/`.
+The default friend, full and slim outputs stay separate. Older friends
+lack the original constituent assignments and need regeneration for retagging.
+
+* The temporary capture runs alongside the existing AK15 path. The job
+  checks the original packed candidate references and maps jets to final
+  AK15Puppi order before writing. The event identifiers align independently
+  scheduled streams. MC reuses its source check. Data reads the original
+  Mini EventAuxiliary to recover physical entries.
+* `AK15Index[i]` corresponds to `Events[i]`. For unmatched data,
+  `AK15MissingIndex[i]` corresponds to `MissingEvents[i]`. Rejected MC
+  rows have no index. Within each row, split `AK15Puppi_constituentIdx`
+  using the per-jet lengths in `AK15Puppi_nConstituents`. These ordered
+  keys index the original Mini's `packedPFCandidates` at `miniEntry`.
+  The double-precision `AK15Puppi_rawPx`, `rawPy`, `rawPz` and `rawE`
+  columns preserve the tagger jet momentum. All four use the AK15Puppi prefix.
+* `NanoTuplesFriendCheck` contains the source LFN, `raw_mini_uuid`,
+  `raw_mini_events` and `ak15_index_version`. The retag worker checks
+  the Mini UUID, physical entries, event IDs, jet counts and indices.
+  An input or validation error fails the job before stage-out.
+
+Once indexed friends exist, use one sample directory or a single ROOT file.
+Directory listings are non-recursive. Standard Data/MC paths select the
+worker automatically. Elsewhere, specify `--mode data` or `--mode mc`.
+
+```bash
+base=root://cceos.ihep.ac.cn:1094//store/user/zkou/CustomizedNanoAOD-friend-index/V0/2024
+python3 request_run_retag.py --input "$base/Data/EGamma0/Run2024C-MINIv6NANOv15-v1" --tagger Xggg
+condor_submit jdl_retag/EGamma0_Run2024C-MINIv6NANOv15-v1_Xggg_retag.jdl
+```
+
+Each job reads one friend and its original Mini. It restores the saved jets,
+recomputes the inputs using packed candidates, lost tracks, primary and
+secondary vertices, and runs only the requested model. No official Nano
+lookup or clustering is needed. The output keeps the basename under
+`CustomizedNanoAOD-retag/<tagger>/V0/2024/{Data,MC}/<sample>/<prepid>/`.
+Use a distinct `--output root://.../base` for different input productions
+with the same filenames. Output trees preserve the corresponding friend
+row and jet order and contain identifiers, `nAK15Puppi` and
+`AK15Puppi_<tagger>_<score>`. `NanoTuplesRetag` records the model name,
+parent friend UUID and original Mini identity.
+
+With the model installed, run this local test in the built CMSSW environment.
+
+```bash
+cmsRun retag_cfg.py friend=/path/to/indexed.root tagger=Xggg output=scores.root
+```
+
+Use `mini=/path/to/replica.root` to read a local copy of the same Mini.
+The registered models are `Xggg` and `GloParTv2`. Retagging saves all
+declared raw model outputs. For another compatible tagger, register its
+module, producer prefix, model directory and download URL in
+`python/newTagger/ak15_models.py`. The module must expose matching
+`<prefix>TagInfos` and `<prefix>JetTags` configurations. This format
+preserves the existing jet membership and four-vectors. Models requiring
+different clustering or additional PAT jet information need other inputs.
+
 ### Model configuration (optional)
 
 To configure which models are run and which outputs are saved in NanoAOD, edit `python/nanoTuples_cff.py`:

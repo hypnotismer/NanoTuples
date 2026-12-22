@@ -1,5 +1,9 @@
 <use name="FWCore/Framework"/>
 <library file="*.cc" name="PhysicsToolsNanoTuplesPlugins">
+  <use name="FWCore/ServiceRegistry"/>
+  <use name="DataFormats/Provenance"/>
+  <use name="root"/>
+  <lib name="TreePlayer"/>
   <use name="DataFormats/Candidate"/>
   <use name="DataFormats/PatCandidates"/>
   <use name="DataFormats/NanoAOD"/>

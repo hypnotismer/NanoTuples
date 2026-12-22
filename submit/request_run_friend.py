@@ -168,6 +168,8 @@ def mc_environment(records, by_mini, proxy):
 
 def main() -> None:
     parser = submission.make_parser(__doc__)
+    parser.add_argument("--save-ak15-index", action="store_true",
+                        help="Keep the original jet four-vectors and packed PF indices for retagging")
     parser.add_argument("--official-dataset", help="optional standard Nano series to search, newest version first")
     parser.add_argument("--one-in", type=int,
                         help="data: lumi %% N == 0; MC: sorted file index %% N == 0")
@@ -206,15 +208,20 @@ def main() -> None:
     if mode == "mc" and len(official) > 1:
         target = [by_mini[dataset_from_lfn(submission.input_uri(r["file"][0]["name"]))] for r in records]
     environment = {"NANO_OFFICIAL_DATASETS": target}
+    kind = "friend"
+    suffix = "_friend"
+    if args.save_ak15_index:
+        environment["NANO_SAVE_AK15_INDEX"] = "1"
+        kind, suffix = "friend-index", "_friend_index"
     if mode == "mc":
         environment.update(mc_environment(records, by_mini, proxy))
     submission.write_jdl(args, records, proxy, mode,
                          executable=submission.SUBMIT / f"run-{mode}-2024-friend.sh",
-                         product="CustomizedNanoAOD-friend" + tag, suffix="_friend",
-                         log_subdir="friend" + tag, jdl_dir=jdl_dir,
+                         product="CustomizedNanoAOD-" + kind + tag, suffix=suffix,
+                         log_subdir=kind + tag, jdl_dir=jdl_dir,
                          extra_arguments={"LUMIS": ranges} if ranges else None,
                          environment=environment,
-                         label="friend" + tag)
+                         label=kind + tag)
 
 
 if __name__ == "__main__":

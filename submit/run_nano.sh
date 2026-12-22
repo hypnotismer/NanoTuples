@@ -60,21 +60,7 @@ mkdir -p PhysicsTools
 git clone https://github.com/hypnotismer/NanoTuples.git PhysicsTools/NanoTuples -b nanov15-finetune-xggg
 echo "NanoTuples production revision: $(git -C PhysicsTools/NanoTuples rev-parse HEAD)"
 
-# Official CMSSW fix for null transport information in XRootD error reports.
-# cms-sw/cmssw#51162, backport of #49704; keep CMSSW_15_0_10 otherwise unchanged.
-mkdir -p Utilities/XrdAdaptor
-cp -r "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/BuildFile.xml" \
-      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/interface" \
-      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/src" \
-      "$CMSSW_RELEASE_BASE/src/Utilities/XrdAdaptor/plugins" Utilities/XrdAdaptor/
-patch --batch -p1 < PhysicsTools/NanoTuples/patches/xrdadaptor-pointer-safety.patch
-
-wget https://zkou.web.cern.ch/tmp/V02_xggg_finetune/model_opset14.onnx \
-    -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02_xggg_finetune/model.onnx
-wget https://coli.web.cern.ch/coli/repo/NanoTuples_data/InclParticleTransformer-MD/ak15/V02/model.onnx \
-    -O PhysicsTools/NanoTuples/data/InclParticleTransformer-MD/ak15/V02/model.onnx
-
-scram b -j "$threads"
+bash PhysicsTools/NanoTuples/submit/build_worker.sh "$threads" GloParTv2 Xggg
 
 if [[ "$NANO_MODE" == mc ]]; then
     mode_flag=--mc
@@ -107,6 +93,17 @@ with open(sys.argv[1], "a") as config:
 LUMIPY
 fi
 
+index_options=()
+if [[ "$NANO_OUTPUT_KIND" == friend && "${NANO_SAVE_AK15_INDEX:-0}" == 1 ]]; then
+    export AK15_CAPTURE="$workdir/ak15_capture.root"
+    cat >> "$workdir/nano_cfg.py" <<'PYCFG'
+
+import os
+from PhysicsTools.NanoTuples.ak15Index_cff import addAK15Index
+addAK15Index(process, os.environ["AK15_CAPTURE"])
+PYCFG
+    index_options=(--ak15-index "$AK15_CAPTURE")
+fi
 cmsRun "$workdir/nano_cfg.py"
 test -s "$workdir/nano.root"
 output_file="$workdir/nano.root"
@@ -126,7 +123,7 @@ elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
         friend_options+=(--expected-events "$events")
     fi
     python3 PhysicsTools/NanoTuples/python/partition_friend_nano.py \
-        "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}"
+        "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}" "${index_options[@]}"
     test -s "$workdir/nano_friend.root"
     output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"

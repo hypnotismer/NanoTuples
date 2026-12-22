@@ -17,11 +17,13 @@ import ROOT
 try:
     from .friend_dbs import dataset_from_lfn as official_dataset, lfn, uri
     from .friend_nano import keys, official_record, open_nano, selected_branches
-    from .mc_friend import select_mc
+    from .mc_friend import read_file_keys, select_mc
+    from .friend_index import INDEX_VERSION, positions, validate_indices, write_indices
 except ImportError:
     from friend_dbs import dataset_from_lfn as official_dataset, lfn, uri
     from friend_nano import keys, official_record, open_nano, selected_branches
-    from mc_friend import select_mc
+    from mc_friend import read_file_keys, select_mc
+    from friend_index import INDEX_VERSION, positions, validate_indices, write_indices
 
 ROOT.PyConfig.IgnoreCommandLineOptions = True
 
@@ -182,7 +184,8 @@ def select_data(values, miniaod, official_datasets, redirector):
 
 def partition(input_path: Path, output_path: Path, *, miniaod: str,
               official_datasets: list[str], redirector="root://cms-xrd-global.cern.ch/",
-              scratch: Path | None = None, expected_events: int | None = None) -> dict:
+              scratch: Path | None = None, expected_events: int | None = None,
+              ak15_index: Path | None = None) -> dict:
     if input_path.resolve() == output_path.resolve():
         raise ValueError("Input and output must be different files")
     if not official_datasets:
@@ -201,7 +204,11 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                                "an old AK15-only friend cannot recover missing branches")
         values = keys(tree)
         if is_mc:
-            matched, official, extra = select_mc(values, miniaod, official_datasets, redirector, expected_events)
+            args = (values, miniaod, official_datasets, redirector, expected_events)
+            if ak15_index:
+                matched, official, extra, entries = select_mc(*args, with_entries=True)
+            else:
+                matched, official, extra = select_mc(*args)
             missing = np.empty(0, dtype=np.int64)
         else:
             unique_order(values, str(input_path))
@@ -209,6 +216,12 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                 raise RuntimeError("Customized Nano event count differs from the production input")
             matched, missing, official = select_data(values, miniaod, official_datasets, redirector)
             extra = {}
+            if ak15_index:
+                raw, uuid = read_file_keys(uri(miniaod, redirector), None, mini=True)
+                entries = positions(raw, values[np.concatenate((matched, missing))])
+                extra.update(raw_mini_uuid=uuid, raw_mini_events=len(raw))
+        if ak15_index:
+            extra["ak15_index_version"] = INDEX_VERSION
         lumis = Counter((int(v["run"]), int(v["luminosityBlock"])) for v in values[missing])
         report = {"format": FORMAT, "miniaod": lfn(miniaod),
                   "official_datasets": sorted(set(official_datasets)), "official_files": official,
@@ -226,6 +239,8 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                 copy_rows(tree, output, "Events", matched, branches)
                 if len(missing):
                     copy_rows(tree, output, MISSING_TREE, missing)
+                if ak15_index:
+                    write_indices(ak15_index, output, values, matched, missing, entries)
                 for name in ("Runs", "LuminosityBlocks"):
                     metadata = source.Get(name)
                     if metadata:
@@ -242,6 +257,8 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                 output.Close()
             check, friend_tree = open_nano(produced)
             try:
+                if ak15_index:
+                    validate_indices(check, report, entries)
                 if (not np.array_equal(keys(friend_tree), values[matched]) or
                         {b.GetName() for b in friend_tree.GetListOfBranches()} != set(branches)):
                     raise RuntimeError("Saved friend event IDs or branches differ from the input")
@@ -266,11 +283,12 @@ def main():
     parser.add_argument("--official-dataset", action="append", required=True)
     parser.add_argument("--redirector", default="root://cms-xrd-global.cern.ch/")
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--ak15-index", type=Path, help="Temporary AK15 capture from cmsRun")
     parser.add_argument("--expected-events", type=int)
     args = parser.parse_args()
     result = partition(args.input, args.output, miniaod=args.miniaod,
                        official_datasets=args.official_dataset, redirector=args.redirector,
-                       scratch=args.scratch, expected_events=args.expected_events)
+                       scratch=args.scratch, expected_events=args.expected_events, ak15_index=args.ak15_index)
     outcome = (f"{result['dropped_events']} dropped {result['dropped_by_reason']}"
                if "dropped_events" in result else f"{result['full_events']} full in {MISSING_TREE}")
     print(f"Checked friend: {result['events']} customized rows, {result['friend_events']} AK15-only, {outcome}", flush=True)

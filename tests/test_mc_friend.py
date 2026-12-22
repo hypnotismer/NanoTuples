@@ -147,6 +147,18 @@ class MCFriendTests(unittest.TestCase):
         finally:
             root.Close()
 
+    def test_index_uses_original_entry_after_mc_rejection_and_sort(self):
+        from test_friend_index import capture
+        self.mini(A, [8, 1, 4, 1, 9])
+        self.nano(N1, [4, 1, 8], [A])
+        captured = capture(self.directory / "capture.root", [1, 9, 4, 8])
+        result = self.produce([8, 9, 1, 4], ak15_index=captured)
+        self.check_output(result, [4, 8])
+        f = ROOT.TFile.Open(str(self.output))
+        self.assertEqual([int(r.miniEntry) for r in f.Get("AK15Index")], [2, 0])
+        self.assertFalse(f.Get("AK15MissingIndex"))
+        f.Close()
+
     def test_filtered_source_and_duplicates_within_and_across_nanos(self):
         x = [BASE_EVENT + i for i in range(12)]
         self.mini(A, x[:9] + [x[1]])  # The duplicate is outside the customized prefix.
