@@ -15,7 +15,7 @@ import friend_index
 import partition_friend_nano as part
 
 
-def capture(path, numbers, *, corrupt=False):
+def capture(path, numbers, *, corrupt=False, offset=0):
     f = ROOT.TFile.Open(str(path), "RECREATE")
     f.mkdir("ak15Index").cd()
     tree = ROOT.TTree("AK15Index", "AK15Index")
@@ -32,7 +32,7 @@ def capture(path, numbers, *, corrupt=False):
     for x in numbers:
         event[0] = x
         sizes.assign(x % 3, 1)
-        ids.assign(x % 3 + int(corrupt), x % 100)
+        ids.assign(x % 3 + int(corrupt), x % 100 + offset)
         for v in p4:
             v.assign(x % 3, 1.00000000000001)
         tree.Fill()
@@ -51,7 +51,7 @@ class IndexTests(unittest.TestCase):
         write_full(self.full, self.x)
         capture(self.index, self.x[::-1])
 
-    def produce(self, selected, raw=None):
+    def produce(self, selected, raw=None, **kwargs):
         write_tree(self.nano, selected)
         f, tree = part.open_nano(self.full)
         original = part.keys(tree)[[2, 3, 0, 1]]
@@ -59,7 +59,79 @@ class IndexTests(unittest.TestCase):
         with patch.object(part.Discovery, "candidates", return_value=[str(self.nano)]), \
                 patch.object(part, "read_file_keys", return_value=(original if raw is None else raw, "mini-uuid")):
             return part.partition(self.full, self.out, miniaod=MINI, official_datasets=[DATASET],
-                                  ak15_index=self.index)
+                                  ak15_index=self.index, **kwargs)
+
+    def test_ak15_only_all_matched_skips_full_job(self):
+        write_tree(self.full, self.x, custom=True)
+        with patch.object(part, "recover_data") as recover:
+            self.produce(self.x[::-1], data_config=self.full.with_suffix(".py"))
+        recover.assert_not_called()
+        self.assertEqual(friend_index.inspect_friend(str(self.out))["full_events"], 0)
+
+    def test_recover_only_data_gaps_and_use_second_capture(self):
+        write_tree(self.full, self.x, custom=True, mc=True)
+        cfg = self.full.with_suffix(".py")
+        cfg.write_text("# original data config")
+        missing = [self.x[0], self.x[2]]
+
+        def run(cmd, check):
+            self.assertEqual(cmd[0], "cmsRun")
+            self.assertTrue(check)
+            path = Path(cmd[1])
+            self.assertIn("original data config", path.read_text())
+            ranges = (path.parent / "events.txt").read_text().splitlines()
+            self.assertEqual(ranges, [f"1:2:{x}-1:2:{x}" for x in missing])
+            write_full(path.parent / "recovered.root", missing[::-1])
+            capture(path.parent / "recovered_index.root", missing[::-1], offset=20)
+
+        with patch.object(part.subprocess, "run", side_effect=run) as cms_run:
+            self.produce([self.x[3], self.x[1]], data_config=cfg)
+        cms_run.assert_called_once()
+        self.assertEqual(friend_index.inspect_friend(str(self.out))["full_events"], 2)
+        with ROOT.TFile.Open(str(self.out)) as f:
+            self.assertFalse(f.Get("Events").GetBranch("PFMET_pt"))
+            full = f.Get("MissingEvents")
+            self.assertEqual([int(r.event) for r in full], missing)
+            self.assertEqual([r.PFMET_pt for r in full], [x % 100 + 2000 for x in missing])
+            idx = f.Get("AK15MissingIndex")
+            self.assertEqual([r.miniEntry for r in idx], [2, 0])
+            for row in idx:
+                x = int(row.event)
+                self.assertEqual(list(row.AK15Puppi_constituentIdx), [x % 100 + 20] * (x % 3))
+
+    def test_incorrect_recovered_data_ids_are_rejected(self):
+        write_tree(self.full, self.x, custom=True, mc=True)
+        wrong = self.full.with_name("wrong.root")
+        write_full(wrong, self.x[:2])
+        with patch.object(part, "recover_data", return_value=(wrong, self.index)):
+            with self.assertRaisesRegex(RuntimeError, "Missing or ambiguous"):
+                self.produce(self.x[:2], data_config=self.full.with_suffix(".py"))
+        self.assertFalse(self.out.exists())
+
+    def test_all_missing_uses_original_selection(self):
+        write_tree(self.full, self.x, custom=True, mc=True)
+        cfg = self.full.with_suffix(".py")
+        cfg.write_text("# original lumi mask and event cap")
+
+        def run(cmd, check):
+            path = Path(cmd[1])
+            self.assertNotIn("eventsToProcess", path.read_text())
+            self.assertIn("original lumi mask and event cap", path.read_text())
+            write_full(path.parent / "recovered.root", self.x)
+            capture(path.parent / "recovered_index.root", self.x)
+
+        with patch.object(part.subprocess, "run", side_effect=run):
+            self.produce([], data_config=cfg)
+        self.assertEqual(friend_index.inspect_friend(str(self.out))["full_events"], 4)
+
+    def test_ak15_only_read_error_never_triggers_recovery(self):
+        write_tree(self.full, self.x, custom=True)
+        with patch.object(part, "open_remote", side_effect=RuntimeError("I/O error")), \
+                patch.object(part, "recover_data") as recover:
+            with self.assertRaisesRegex(RuntimeError, "I/O error"):
+                self.produce(self.x, data_config=self.full.with_suffix(".py"))
+        recover.assert_not_called()
+        self.assertFalse(self.out.exists())
 
     def test_data_order_and_missing(self):
         self.produce([self.x[3], self.x[1]])

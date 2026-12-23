@@ -26,40 +26,40 @@ def positions(source, wanted):
     return order[starts]
 
 
-def write_indices(path, output, values, matched, missing, entries):
-    capture = ROOT.TFile.Open(str(path), "READ")
-    try:
+def write_indices(path, output, values, matched, missing, entries, *, missing_capture=None):
+    if len(matched) + len(missing) != len(entries) or len(np.unique(entries)) != len(entries):
+        raise RuntimeError("Invalid MiniAOD entry mapping")
+    _write_index(path, output, "AK15Index", values, values[matched], entries[:len(matched)])
+    if len(missing):
+        # A second cmsRun has its own jet ordering and capture, both for the gap only.
+        expected = values if missing_capture is None else values[missing]
+        _write_index(missing_capture or path, output, "AK15MissingIndex",
+                     expected, values[missing], entries[len(matched):])
+
+
+def _write_index(path, output, name, expected, wanted, entries):
+    with ROOT.TFile.Open(str(path), "READ") as capture:
         tree = capture.Get("ak15Index/AK15Index")
-        if capture.TestBit(ROOT.TFile.kRecovered) or not tree or tree.GetEntries() != len(values):
+        if capture.TestBit(ROOT.TFile.kRecovered) or not tree or tree.GetEntries() != len(expected):
             raise RuntimeError("Incomplete AK15 capture")
-        # TFileService and NanoAODOutputModule need not see streams in the same order.
+        # TFileService and NanoAODOutputModule can see streams in different orders.
         captured = keys(tree)
-        if not np.array_equal(np.sort(captured), np.sort(values)):
+        if not np.array_equal(np.sort(captured), np.sort(expected)):
             raise RuntimeError("AK15 capture and customized Nano event keys differ")
-        rows = positions(captured, values[np.concatenate((matched, missing))])
-        if len(rows) != len(entries) or len(np.unique(entries)) != len(entries):
-            raise RuntimeError("Invalid MiniAOD entry mapping")
-        start = 0
-        for (_, name), group in zip(INDEX_TREES, (matched, missing)):
-            if name == "AK15MissingIndex" and not len(group):
-                continue
-            stop = start + len(group)
-            output.cd()
-            index = tree.CloneTree(0)
-            index.SetName(name)
-            entry = array("q", [0])
-            index.Branch("miniEntry", entry, "miniEntry/L")
-            for branch in index.GetListOfBranches():
-                branch.SetCompressionSettings(output.GetCompressionSettings())
-            for i in range(start, stop):
-                entry[0] = int(entries[i])
-                if tree.GetEntry(int(rows[i])) <= 0 or index.Fill() < 0:
-                    raise RuntimeError("Cannot copy AK15 input row")
-            if index.Write() <= 0:
-                raise RuntimeError(f"Cannot write {name}")
-            start = stop
-    finally:
-        capture.Close()
+        rows = positions(captured, wanted)
+        output.cd()
+        index = tree.CloneTree(0)
+        index.SetName(name)
+        entry = array("q", [0])
+        index.Branch("miniEntry", entry, "miniEntry/L")
+        for branch in index.GetListOfBranches():
+            branch.SetCompressionSettings(output.GetCompressionSettings())
+        for row, physical in zip(rows, entries):
+            entry[0] = int(physical)
+            if tree.GetEntry(int(row)) <= 0 or index.Fill() < 0:
+                raise RuntimeError("Cannot copy AK15 input row")
+        if index.Write() <= 0:
+            raise RuntimeError(f"Cannot write {name}")
 
 
 def validate_indices(root, report, entries=None):

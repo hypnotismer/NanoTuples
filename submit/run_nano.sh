@@ -103,6 +103,20 @@ with open(sys.argv[1], "a") as config:
 LUMIPY
 fi
 
+recovery_options=()
+if [[ "$NANO_OUTPUT_KIND" == friend ]]; then
+    if [[ "$NANO_MODE" == data ]]; then
+        # Keep the original config for the rare unmatched data rows.
+        cp "$workdir/nano_cfg.py" "$workdir/data_full_cfg.py"
+        recovery_options=(--data-config "$workdir/data_full_cfg.py")
+    fi
+    cat >> "$workdir/nano_cfg.py" <<'PYCFG'
+
+from PhysicsTools.NanoTuples.ak15Only_cff import configureAK15Only
+configureAK15Only(process)
+PYCFG
+fi
+
 index_options=()
 if [[ "$NANO_OUTPUT_KIND" != slim && "${NANO_SAVE_AK15_INDEX:-0}" == 1 ]]; then
     export AK15_CAPTURE="$workdir/ak15_capture.root"
@@ -133,7 +147,7 @@ elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
         friend_options+=(--expected-events "$events")
     fi
     python3 PhysicsTools/NanoTuples/python/partition_friend_nano.py \
-        "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}" "${index_options[@]}"
+        "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}" "${index_options[@]}" "${recovery_options[@]}"
     test -s "$workdir/nano_friend.root"
     output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"

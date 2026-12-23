@@ -182,10 +182,55 @@ def select_data(values, miniaod, official_datasets, redirector):
     return matched, missing, official
 
 
+def recover_data(config, directory, wanted, *, all_missing, indexed):
+    """Run the original full data configuration only for confirmed gaps."""
+    nano = directory / "recovered.root"
+    capture = directory / "recovered_index.root" if indexed else None
+    cfg = directory / "recover_cfg.py"
+    with cfg.open("w") as out:
+        out.write(config.read_text() + "\n")
+        print(f"process.NANOAODoutput.fileName = {'file:' + str(nano)!r}", file=out)
+        if not all_missing:
+            # These exact IDs already passed the original lumi mask and event cap.
+            # A gap can occur after the first N input events in file order.
+            ranges = directory / "events.txt"
+            with ranges.open("w") as events:
+                for run, lumi, event in wanted:
+                    print(f"{run}:{lumi}:{event}-{run}:{lumi}:{event}", file=events)
+            print("process.maxEvents.input = -1", file=out)
+            print("if hasattr(process.source, 'lumisToProcess'): del process.source.lumisToProcess", file=out)
+            print(f"with open({str(ranges)!r}) as events:", file=out)
+            print("    process.source.eventsToProcess = cms.untracked.VEventRange(*events.read().splitlines())",
+                  file=out)
+        if indexed:
+            print("from PhysicsTools.NanoTuples.ak15Index_cff import addAK15Index", file=out)
+            print(f"addAK15Index(process, {str(capture)!r})", file=out)
+    print(f"Recovering {len(wanted)} unmatched data events from MiniAOD", flush=True)
+    subprocess.run(["cmsRun", str(cfg)], check=True)
+    return nano, capture
+
+
+def copy_recovered(path, output, wanted, branches):
+    source, tree = open_nano(path)
+    try:
+        if (source.TestBit(ROOT.TFile.kRecovered) or not tree.GetBranch("PFMET_pt")
+                or set(selected_branches(tree)) != set(branches)):
+            raise RuntimeError("Incomplete recovered data Nano or inconsistent AK15 schema")
+        recovered = keys(tree)
+        if len(recovered) != len(wanted):
+            raise RuntimeError("Wrong recovered data event count")
+        # The full job may complete events in a different order.
+        rows = positions(recovered, wanted)
+        copy_rows(tree, output, MISSING_TREE, rows)
+        return {b.GetName() for b in tree.GetListOfBranches()}
+    finally:
+        source.Close()
+
+
 def partition(input_path: Path, output_path: Path, *, miniaod: str,
               official_datasets: list[str], redirector="root://cms-xrd-global.cern.ch/",
               scratch: Path | None = None, expected_events: int | None = None,
-              ak15_index: Path | None = None) -> dict:
+              ak15_index: Path | None = None, data_config: Path | None = None) -> dict:
     if input_path.resolve() == output_path.resolve():
         raise ValueError("Input and output must be different files")
     if not official_datasets:
@@ -199,7 +244,9 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
         if not all(d.endswith(tier) for d in official_datasets):
             raise ValueError("Official dataset tier does not match the source Mini")
         full_branches = {b.GetName() for b in tree.GetListOfBranches()}
-        if not is_mc and "PFMET_pt" not in full_branches:
+        if is_mc and data_config is not None:
+            raise ValueError("Data recovery is unavailable for MC")
+        if not is_mc and data_config is None and "PFMET_pt" not in full_branches:
             raise RuntimeError("Input must be a full customized Nano with standard PFMET_pt; "
                                "an old AK15-only friend cannot recover missing branches")
         values = keys(tree)
@@ -231,16 +278,25 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                   "missing_lumis": [{"run": run, "luminosityBlock": lumi, "events": count}
                                     for (run, lumi), count in sorted(lumis.items())], **extra}
         with tempfile.TemporaryDirectory(prefix="nano_partition_", dir=output_path.parent) as directory:
-            produced = Path(directory) / output_path.name
+            directory = Path(directory).resolve()
+            recovered = missing_capture = None
+            if len(missing) and data_config is not None:
+                recovered, missing_capture = recover_data(
+                    data_config, directory, values[missing], all_missing=not len(matched),
+                    indexed=ak15_index is not None)
+            produced = directory / "partition.root"
             output = ROOT.TFile.Open(str(produced), "RECREATE", "", source.GetCompressionSettings())
             if not output or output.IsZombie():
                 raise RuntimeError(f"Cannot create partitioned friend: {produced}")
             try:
                 copy_rows(tree, output, "Events", matched, branches)
-                if len(missing):
+                if recovered is not None:
+                    full_branches = copy_recovered(recovered, output, values[missing], branches)
+                elif len(missing):
                     copy_rows(tree, output, MISSING_TREE, missing)
                 if ak15_index:
-                    write_indices(ak15_index, output, values, matched, missing, entries)
+                    write_indices(ak15_index, output, values, matched, missing, entries,
+                                  missing_capture=missing_capture)
                 for name in ("Runs", "LuminosityBlocks"):
                     metadata = source.Get(name)
                     if metadata:
@@ -284,11 +340,13 @@ def main():
     parser.add_argument("--redirector", default="root://cms-xrd-global.cern.ch/")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--ak15-index", type=Path, help="Temporary AK15 capture from cmsRun")
+    parser.add_argument("--data-config", type=Path, help="Original full cmsRun config for data gaps")
     parser.add_argument("--expected-events", type=int)
     args = parser.parse_args()
     result = partition(args.input, args.output, miniaod=args.miniaod,
                        official_datasets=args.official_dataset, redirector=args.redirector,
-                       scratch=args.scratch, expected_events=args.expected_events, ak15_index=args.ak15_index)
+                       scratch=args.scratch, expected_events=args.expected_events,
+                       ak15_index=args.ak15_index, data_config=args.data_config)
     outcome = (f"{result['dropped_events']} dropped {result['dropped_by_reason']}"
                if "dropped_events" in result else f"{result['full_events']} full in {MISSING_TREE}")
     print(f"Checked friend: {result['events']} customized rows, {result['friend_events']} AK15-only, {outcome}", flush=True)

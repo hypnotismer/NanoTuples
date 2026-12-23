@@ -102,7 +102,13 @@ cmsDriver.py --python_filename test_nanoTuples_data2024.py --eventcontent NANOAO
 ### 2024 AK15 friend production
 
 Run `python3 request_run_friend.py <sample> <prepid>` from `submit/`. Each job
-processes one MiniAOD. For MC, the job reads the entire original Mini's
+processes one MiniAOD. The friend path runs AK15 reclustering, substructure,
+the two AK15 taggers and optional index capture. It skips the standard
+Nano sequence and retains the run and lumi metadata, including MC weight
+sums before matching. Full and slim production keep the standard sequence.
+Private WZR samples use full production.
+
+For MC, the job reads the entire original Mini's
 `EventAuxiliary`, even with `--events`. It keeps an AK15 row when its
 `(run, luminosityBlock, event)` occurs once in the source Mini and once across
 the candidate Nano files in the selected official dataset version.
@@ -145,7 +151,14 @@ half-open entry ranges in friend row order. For MC, `friend_events` plus
 `nano_files_without_parents` counts missing relations in the dataset and
 `fallback_nano_candidates` counts the files left after lumi filtering.
 `other_parent_files` counts other possible Mini sources before lumi exclusion.
-Data jobs keep the full payload of unmatched events in `MissingEvents`.
+
+For data, the worker first matches the selected AK15 rows to official Nano.
+If any rows are missing, the same job runs the full customized Nano config
+on only those events and writes them to `MissingEvents`. It verifies the
+event IDs and aligns the second capture to those rows. If all rows are
+missing it reuses the original lumi selection and event limit. Official
+file read errors, ambiguous matches and failed recovery fail the job.
+The worker publishes one ROOT file after validation.
 
 ### Optional AK15 constituent index and retagging
 
