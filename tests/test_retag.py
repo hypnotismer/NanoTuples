@@ -44,6 +44,21 @@ class RetagSubmissionTests(unittest.TestCase):
         self.assertIn("NANO_SAVE_AK15_INDEX=1", jdl.read_text())
         self.assertIn("CustomizedNanoAOD-friend-index/V0/2024/Data", jdl.read_text())
 
+    def test_full_index_opt_in(self):
+        sample = self.base / "samples" / "WZR" / "Private"
+        sample.mkdir(parents=True)
+        (sample / "dataset").write_text("root://site//store/user/test/MC/WZR")
+        record = {"file": [{"name": "root://site//store/user/test/MC/WZR/1.root", "nevents": 100}]}
+        (sample / "filelist").write_text(json.dumps([record]))
+        argv = [submission.__file__, "WZR", "Private", "--save-ak15-index"]
+        with patch.object(sys, "argv", argv), patch.object(submission, "SAMPLES", self.base / "samples"), \
+                patch.object(submission, "generate_x509up", return_value=self.base / "proxy"):
+            submission.main()
+        text = (self.submit / "jdl" / "WZR_Private.jdl").read_text()
+        self.assertIn("NANO_SAVE_AK15_INDEX=1", text)
+        self.assertIn("CustomizedNanoAOD/V0/2024/MC/WZR/Private/1.root", text)
+        self.assertNotIn("NANO_OFFICIAL_DATASETS", text)
+
     def test_one_retag_job_per_input(self):
         inputs = [{"file": [{"name": self.args.input + "/" + n}]} for n in ["b.root", "a.root"]]
         with patch.object(submission, "scan_dataset", return_value=inputs):

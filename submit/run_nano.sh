@@ -68,6 +68,16 @@ else
     mode_flag=--data
 fi
 
+# Private signal files are small. Use the same local replica for cmsRun
+# and EventAuxiliary, and keep the original remote URL for later retagging.
+driver_input=$filein
+index_input=()
+if [[ "$NANO_OUTPUT_KIND" == full && "${NANO_SAVE_AK15_INDEX:-0}" == 1 && "$filein" == root://*/store/user/* ]]; then
+    xrdcp --nopbar "$filein" "$workdir/input_mini.root"
+    driver_input="file:$workdir/input_mini.root"
+    index_input=(--local-mini "$workdir/input_mini.root")
+fi
+
 cmsDriver.py \
     "$mode_flag" \
     -n "$driver_events" \
@@ -80,7 +90,7 @@ cmsDriver.py \
     --scenario pp \
     --era "$NANO_ERA" \
     --customise "$NANO_CUSTOMISE" \
-    --filein "$filein" \
+    --filein "$driver_input" \
     --fileout "file:$workdir/nano.root" \
     --no_exec
 
@@ -94,7 +104,7 @@ LUMIPY
 fi
 
 index_options=()
-if [[ "$NANO_OUTPUT_KIND" == friend && "${NANO_SAVE_AK15_INDEX:-0}" == 1 ]]; then
+if [[ "$NANO_OUTPUT_KIND" != slim && "${NANO_SAVE_AK15_INDEX:-0}" == 1 ]]; then
     export AK15_CAPTURE="$workdir/ak15_capture.root"
     cat >> "$workdir/nano_cfg.py" <<'PYCFG'
 
@@ -127,6 +137,9 @@ elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
     test -s "$workdir/nano_friend.root"
     output_file="$workdir/nano_friend.root"
     rm "$workdir/nano.root"
+elif [[ "${NANO_SAVE_AK15_INDEX:-0}" == 1 ]]; then
+    python3 PhysicsTools/NanoTuples/python/full_nano_index.py \
+        "$output_file" "$AK15_CAPTURE" "$filein" "$NANO_MODE" "$events" "${index_input[@]}"
 fi
 
 remote=${fileout#root://}

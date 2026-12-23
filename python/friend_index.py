@@ -12,6 +12,7 @@ else:
     from friend_nano import keys
 
 INDEX_VERSION = 1
+FULL_METADATA = "NanoTuplesAK15Index"
 INDEX_TREES = (("Events", "AK15Index"), ("MissingEvents", "AK15MissingIndex"))
 
 
@@ -103,9 +104,10 @@ def validate_indices(root, report, entries=None):
 def inspect_friend(path):
     root = ROOT.TFile.Open(path, "READ")
     try:
-        if root.IsZombie() or root.TestBit(ROOT.TFile.kRecovered) or not root.Get("NanoTuplesFriendCheck"):
-            raise RuntimeError("Cannot open indexed friend metadata")
-        report = json.loads(str(root.Get("NanoTuplesFriendCheck").GetString()))
+        metadata = root.Get("NanoTuplesFriendCheck") or root.Get(FULL_METADATA)
+        if root.IsZombie() or root.TestBit(ROOT.TFile.kRecovered) or not metadata:
+            raise RuntimeError("Cannot open indexed Nano metadata")
+        report = json.loads(str(metadata.GetString()))
         report["retag_lumis"] = validate_indices(root, report)
         report["friend_uuid"] = root.GetUUID().AsString()
         return report

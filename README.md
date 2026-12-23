@@ -178,6 +178,13 @@ lack the original constituent assignments and need regeneration for retagging.
   the Mini UUID, physical entries, event IDs, jet counts and indices.
   An input or validation error fails the job before stage-out.
 
+For a full Nano, including private WZR signal, use
+`python3 request_run.py <sample> <prepid> --save-ak15-index`. This keeps the
+usual full output path and every Nano branch. It adds the aligned
+`AK15Index` tree and `NanoTuplesAK15Index` metadata including the original
+Mini URL, UUID, event count and sample type. No official Nano is needed.
+The same retag command accepts this full file. Keep the source Mini available.
+
 Once indexed friends exist, use one sample directory or a single ROOT file.
 Directory listings are non-recursive. Standard Data/MC paths select the
 worker automatically. Elsewhere, specify `--mode data` or `--mode mc`.

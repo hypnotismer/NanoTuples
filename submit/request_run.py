@@ -278,11 +278,15 @@ def write_jdl(args, records: list[dict], proxy: Path, mode: str, *, executable: 
 
 
 def main() -> None:
-    args = make_parser().parse_args()
+    parser = make_parser()
+    parser.add_argument("--save-ak15-index", action="store_true",
+                        help="Include retag inputs in the full customized Nano")
+    args = parser.parse_args()
     directory, _, mode = read_sample(args)
     proxy = generate_x509up()
     records = input_records(args, directory, proxy)
-    write_jdl(args, records, proxy, mode, executable=SUBMIT / f"run-{mode}-2024.sh")
+    write_jdl(args, records, proxy, mode, executable=SUBMIT / f"run-{mode}-2024.sh",
+              environment={"NANO_SAVE_AK15_INDEX": "1"} if args.save_ak15_index else None)
 
 
 def cli(entry) -> None:

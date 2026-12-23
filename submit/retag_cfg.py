@@ -29,7 +29,7 @@ if not args.friend or not args.tagger:
 # Keep PyROOT and its interpreter outside the cmsRun configuration process.
 report = json.loads(subprocess.check_output(
     ["python3", "-m", "PhysicsTools.NanoTuples.friend_index", args.friend]))
-mode = report["miniaod"].split("/")[2]
+mode = report.get("mode") or report["miniaod"].split("/")[2]
 if mode not in ("mc", "data") or args.mode and mode != args.mode:
     raise ValueError("Friend sample type does not match the requested mode")
 mini = args.mini or uri(report["miniaod"], args.redirector)

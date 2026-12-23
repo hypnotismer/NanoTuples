@@ -10,6 +10,7 @@ import numpy as np
 import ROOT
 
 from test_partition_friend_nano import BASE_EVENT, DATASET, MINI, write_full, write_tree
+import full_nano_index
 import friend_index
 import partition_friend_nano as part
 
@@ -92,6 +93,32 @@ class IndexTests(unittest.TestCase):
     def test_legacy_friend_cannot_be_retagged(self):
         with self.assertRaisesRegex(RuntimeError, "save-ak15-index"):
             friend_index.validate_indices(None, {"raw_mini_uuid": "existing-uuid"})
+
+    def test_full_private_signal(self):
+        mini = "root://site//store/user/test/WZR/1.root"
+        f, tree = part.open_nano(self.full)
+        branches = {b.GetName() for b in tree.GetListOfBranches()}
+        raw = part.keys(tree)[[2, 3, 0, 1]]
+        f.Close()
+        with patch.object(full_nano_index, "read_file_keys", return_value=(raw, "mini-uuid")) as read:
+            full_nano_index.attach(self.full, self.index, mini, "mc", local_mini="local.root")
+            read.assert_called_once_with("local.root", None, mini=True)
+        report = friend_index.inspect_friend(str(self.full))
+        self.assertEqual(report["mode"], "mc")
+        self.assertEqual(report["miniaod"], mini)
+        self.assertEqual(report["raw_mini_uuid"], "mini-uuid")
+        self.assertEqual(report["friend_events"], len(raw))
+        self.assertEqual(report["full_events"], 0)
+        with ROOT.TFile.Open(str(self.full)) as f:
+            self.assertFalse(f.Get("NanoTuplesFriendCheck"))
+            self.assertTrue(f.Get("Runs") and f.Get("LuminosityBlocks"))
+            self.assertEqual({b.GetName() for b in f.Get("Events").GetListOfBranches()}, branches)
+            self.assertEqual([r.miniEntry for r in f.Get("AK15Index")], [2, 3, 0, 1])
+
+    def test_full_rejects_incomplete_signal(self):
+        with patch.object(full_nano_index, "read_file_keys", return_value=(np.arange(5), "uuid")):
+            with self.assertRaisesRegex(RuntimeError, "event count"):
+                full_nano_index.attach(self.full, self.index, "mini.root", "mc")
 
     def test_ambiguous_sources(self):
         with self.assertRaisesRegex(RuntimeError, "ambiguous"):
