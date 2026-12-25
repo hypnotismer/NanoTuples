@@ -14,7 +14,7 @@ import ROOT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import partition_friend_nano as part
-from friend_nano import COLLECTIONS
+from friend_nano import COLLECTIONS, KEY_TYPE
 
 BASE_EVENT = 2**53
 
@@ -243,6 +243,52 @@ class PartitionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "event count differs"):
             self.produce([], expected_events=4)
         self.assertFalse(self.output.exists())
+
+    def test_data_lumi_mismatch_accepts_exact_selected_ids_in_any_order(self):
+        raw = np.array([(1, 3, 5), (2, 2, 6)] +
+                       [(1, 2, e) for e in reversed(self.events)], dtype=KEY_TYPE)
+        with patch.object(part, "read_file_keys", return_value=(raw, "mini-uuid")) as read:
+            result = self.produce([], expected_events=1, lumi_ranges="1:1-1:2+2:3-2:5")
+        read.assert_called_once_with("root://cms-xrd-global.cern.ch/" + MINI, None, mini=True)
+        self.assertEqual(result["lumi_count_check"],
+                         {"mini_uuid": "mini-uuid", "dbs_events": 1, "selected_mini_events": 3})
+        self.assertEqual(result["full_events"], 3)
+
+    def test_data_lumi_mismatch_rejects_missing_extra_duplicate_or_wrong_ids(self):
+        rows = [(1, 2, e) for e in self.events]
+        for label, events in [
+            ("missing", rows + [(1, 2, 9)]),
+            ("extra", rows[:-1]),
+            ("duplicate", rows[:-1] + [rows[0]]),
+            ("different event", rows[:-1] + [(1, 2, self.events[-1] + 1)]),
+            ("different lumi", rows[:-1] + [(1, 3, self.events[-1])]),
+            ("different run", rows[:-1] + [(2, 2, self.events[-1])]),
+        ]:
+            with self.subTest(label=label), patch.object(
+                    part, "read_file_keys", return_value=(np.array(events, dtype=KEY_TYPE), "uuid")):
+                with self.assertRaisesRegex(RuntimeError, "event IDs differ"):
+                    self.produce([], expected_events=4, lumi_ranges="1:2-1:3+2:2-2:2")
+                self.assertFalse(self.output.exists())
+
+    def test_data_lumi_count_match_does_not_reopen_mini(self):
+        with patch.object(part, "read_file_keys") as read:
+            result = self.produce([], expected_events=3, lumi_ranges="1:2-1:2")
+        read.assert_not_called()
+        self.assertNotIn("lumi_count_check", result)
+
+    def test_data_lumi_read_failure_does_not_publish(self):
+        with patch.object(part, "read_file_keys", side_effect=RuntimeError("read failed")):
+            with self.assertRaisesRegex(RuntimeError, "read failed"):
+                self.produce([], expected_events=4, lumi_ranges="1:2-1:2")
+        self.assertFalse(self.output.exists())
+
+    def test_lumi_range_union_is_inclusive_and_preserves_physical_order(self):
+        raw = np.array([(1, 1, 5), (2, 5, 9), (2, 4, 8), (1, 2, 6), (1, 3, 7)], dtype=KEY_TYPE)
+        selected = part.selected_mini_keys(raw, "2:3-2:4+1:2-2:3+1:2-1:2")
+        np.testing.assert_array_equal(selected, raw[[2, 3, 4]])
+        for invalid in ("1:2", "1:3-1:2", "1:0-1:2", "1:1-1:4294967296", "1:2-1:2+"):
+            with self.subTest(interval=invalid), self.assertRaises(ValueError):
+                part.selected_mini_keys(raw, invalid)
 
     def test_old_raw_friend_cannot_supply_full_missing_payload(self):
         write_tree(self.full, self.events, custom=True, mc=True)

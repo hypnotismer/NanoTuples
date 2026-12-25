@@ -8,6 +8,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -103,6 +104,26 @@ def unique_order(values: np.ndarray, label: str) -> np.ndarray:
     if len(values) > 1 and np.any(sorted_values[1:] == sorted_values[:-1]):
         raise RuntimeError(f"Duplicate event identifiers in {label}")
     return order
+
+
+def selected_mini_keys(raw: np.ndarray, lumi_ranges: str) -> np.ndarray:
+    """Apply the worker's inclusive run:lumi ranges to MiniAOD EventAuxiliary."""
+    starts, stops = [], []
+    for interval in lumi_ranges.split("+"):
+        bounds = re.fullmatch(r"([0-9]+):([0-9]+)-([0-9]+):([0-9]+)", interval)
+        if not bounds:
+            raise ValueError(f"Invalid lumi range {interval!r}")
+        run, lumi, end_run, end_lumi = map(int, bounds.groups())
+        if (not all(0 < n <= 0xffffffff for n in (run, lumi, end_run, end_lumi))
+                or (run, lumi) > (end_run, end_lumi)):
+            raise ValueError(f"Invalid lumi range {interval!r}")
+        starts.append((run << 32) | lumi)
+        stops.append((end_run << 32) | end_lumi)
+    # Count ranges started and not yet ended, including overlaps and both endpoints.
+    pairs = (raw["run"].astype(np.uint64) << 32) | raw["luminosityBlock"]
+    started = np.searchsorted(np.array(sorted(starts), dtype=np.uint64), pairs, side="right")
+    ended = np.searchsorted(np.array(sorted(stops), dtype=np.uint64), pairs, side="left")
+    return raw[started > ended]
 
 
 def match(values: np.ndarray, sorted_values: np.ndarray, order: np.ndarray):
@@ -230,7 +251,8 @@ def copy_recovered(path, output, wanted, branches):
 def partition(input_path: Path, output_path: Path, *, miniaod: str,
               official_datasets: list[str], redirector="root://cms-xrd-global.cern.ch/",
               scratch: Path | None = None, expected_events: int | None = None,
-              ak15_index: Path | None = None, data_config: Path | None = None) -> dict:
+              ak15_index: Path | None = None, data_config: Path | None = None,
+              lumi_ranges: str | None = None) -> dict:
     if input_path.resolve() == output_path.resolve():
         raise ValueError("Input and output must be different files")
     if not official_datasets:
@@ -246,6 +268,8 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
         full_branches = {b.GetName() for b in tree.GetListOfBranches()}
         if is_mc and data_config is not None:
             raise ValueError("Data recovery is unavailable for MC")
+        if is_mc and lumi_ranges is not None:
+            raise ValueError("Lumi selection is only supported for data")
         if not is_mc and data_config is None and "PFMET_pt" not in full_branches:
             raise RuntimeError("Input must be a full customized Nano with standard PFMET_pt; "
                                "an old AK15-only friend cannot recover missing branches")
@@ -258,13 +282,27 @@ def partition(input_path: Path, output_path: Path, *, miniaod: str,
                 matched, official, extra = select_mc(*args)
             missing = np.empty(0, dtype=np.int64)
         else:
-            unique_order(values, str(input_path))
-            if expected_events is not None and len(values) != expected_events:
+            order = unique_order(values, str(input_path))
+            mismatch = expected_events is not None and len(values) != expected_events
+            if mismatch and not lumi_ranges:
                 raise RuntimeError("Customized Nano event count differs from the production input")
-            matched, missing, official = select_data(values, miniaod, official_datasets, redirector)
             extra = {}
-            if ak15_index:
+            if mismatch or ak15_index:
                 raw, uuid = read_file_keys(uri(miniaod, redirector), None, mini=True)
+            if mismatch:
+                # DBS can assign the right file total to the wrong lumisections.
+                # Compare all three integer fields, independent of stream order.
+                selected = selected_mini_keys(raw, lumi_ranges)
+                if not np.array_equal(np.sort(selected), values[order]):
+                    raise RuntimeError(
+                        f"Customized Nano event IDs differ from selected MiniAOD "
+                        f"(Nano {len(values)}, MiniAOD {len(selected)}, DBS {expected_events})")
+                extra["lumi_count_check"] = {"dbs_events": expected_events,
+                                             "selected_mini_events": len(selected), "mini_uuid": uuid}
+                print(f"DBS expected {expected_events} events, verified all {len(selected)} "
+                      "selected MiniAOD event IDs against customized Nano", flush=True)
+            matched, missing, official = select_data(values, miniaod, official_datasets, redirector)
+            if ak15_index:
                 entries = positions(raw, values[np.concatenate((matched, missing))])
                 extra.update(raw_mini_uuid=uuid, raw_mini_events=len(raw))
         if ak15_index:
@@ -342,11 +380,12 @@ def main():
     parser.add_argument("--ak15-index", type=Path, help="Temporary AK15 capture from cmsRun")
     parser.add_argument("--data-config", type=Path, help="Original full cmsRun config for data gaps")
     parser.add_argument("--expected-events", type=int)
+    parser.add_argument("--lumi-ranges", help="Same complete-lumi selection as PoolSource.lumisToProcess")
     args = parser.parse_args()
     result = partition(args.input, args.output, miniaod=args.miniaod,
                        official_datasets=args.official_dataset, redirector=args.redirector,
                        scratch=args.scratch, expected_events=args.expected_events,
-                       ak15_index=args.ak15_index, data_config=args.data_config)
+                       ak15_index=args.ak15_index, data_config=args.data_config, lumi_ranges=args.lumi_ranges)
     outcome = (f"{result['dropped_events']} dropped {result['dropped_by_reason']}"
                if "dropped_events" in result else f"{result['full_events']} full in {MISSING_TREE}")
     print(f"Checked friend: {result['events']} customized rows, {result['friend_events']} AK15-only, {outcome}", flush=True)

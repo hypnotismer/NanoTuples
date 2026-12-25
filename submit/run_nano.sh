@@ -146,6 +146,9 @@ elif [[ "$NANO_OUTPUT_KIND" == friend ]]; then
     if (( events >= 0 )); then
         friend_options+=(--expected-events "$events")
     fi
+    if [[ -n "$lumis" ]]; then
+        friend_options+=(--lumi-ranges "$lumis")
+    fi
     python3 PhysicsTools/NanoTuples/python/partition_friend_nano.py \
         "$output_file" "$workdir/nano_friend.root" "${friend_options[@]}" "${index_options[@]}" "${recovery_options[@]}"
     test -s "$workdir/nano_friend.root"
